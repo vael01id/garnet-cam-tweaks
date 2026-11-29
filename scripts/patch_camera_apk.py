@@ -99,6 +99,7 @@ M0_NEW_HEX = struct.pack("<8f", 0.0, 600.0, 1100.0, 1650.0, 2065.0, 2315.0, 2915
 
 DEX_PATCHES = {
     "classes.dex": [
+        ("applySATUltraWideLDC (bypass B0 check for SAT UW LDC)", 0x4F02D8, "38060900", "00000000"),
         ("LZ1/l;->onAnimationUpdate (zero-bounce instant first step)", 0x500232, LZ1L_EXP, LZ1L_NEW),
         ("LZ1/s;->onAnimationStart (NOP A4 targetZoom collision)", 0x50071A, "72207e110100", "000000000000"),
         ("dual/a;->onAnimationStart (NOP A4 targetZoom collision)", 0x7C9BEE, "72207e111000", "000000000000"),
@@ -119,9 +120,9 @@ DEX_PATCHES = {
         ("LD3/e;->K()Z (Native Photo SAT hasSATCamera roleId 60 -> 62)", 0x4B7CAA, "13023c00", "13023e00"),
         ("StopPointScaleZoomSliderDrawAdapter;->initValue (0.6f lower bound)", 0x5C9F68, "38030500", "28050000"),
         ("Lw5/e;->B3 (isZoomRatioSupported = true)", 0x88CF00, "120038053d00", "12100f000000"),
-        ("Lw5/e;->V (default sharpness 1 -> 0 anti-oversharpen)", 0x88FC98, "12107110c2d00000", "12000f0000000000"),
-        ("Lw5/E;->u0 (apply sharpness=0 in Video+Photo; keep Pro manual)", 0x86AC8E, "52228ede12f032020900", "52228ede3b0203001202"),
+        ("Lw5/e;->V (default Photo sharpness 1 -> 0 anti-oversharpen; Video unforced)", 0x88FC98, "12107110c2d00000", "12000f0000000000"),
         ("Lw5/E;->H0 (bypass B0 check so applyUltraWideLDC sends level=1)", 0x868CAE, "38020b00", "00000000"),
+        ("applySATUltraWideLDC (bypass B0 check for SAT UW LDC)", 0x876A4C, "38050900", "00000000"),
         ("BaseModule;->updateUltraWideLDC (bypass B0 check for SAT UW LDC)", 0x514994, "38002e00", "00000000"),
         ("video/z;->k (H.264 cooler bitrate boost: 20M->40M, 50M->60M)", 0x568B8E, H264_EXP, H264_NEW),
         ("video/I;->a (HEVC bitrate 1.33x cooler boost: 15.4M->20.5M, 38.5M->51.3M)", 0x560704, "280f5277553f280c6e2027d103000c002321782b7130032c04015277553f", "280a5277553f280c5277553f0f07000000000000da070704db0707030f07"),

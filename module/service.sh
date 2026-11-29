@@ -12,7 +12,7 @@ while [ "$(getprop sys.boot_completed)" != "1" ]; do
 done
 sleep 3
 
-echo "=== Garnet Lens Switch Module v1.6.6 post-boot ($(date 2>/dev/null || true)) ===" >> "$LOG"
+echo "=== Garnet Lens Switch Module v1.7.0 post-boot ($(date 2>/dev/null || true)) ===" >> "$LOG"
 chmod 0755 "$PATCHER" 2>/dev/null || true
 
 RESETPROP="$(command -v resetprop 2>/dev/null || true)"
@@ -122,7 +122,8 @@ apply_vendor_file() {
 
 if [ -f /vendor/etc/camera/camxoverridesettingsOfUltra.txt ]; then
   apply_vendor_file camx camx etc/camera/camxoverridesettingsOfUltra.txt
-elif [ -f /vendor/etc/camera/camxoverridesettings.txt ]; then
+fi
+if [ -f /vendor/etc/camera/camxoverridesettings.txt ]; then
   apply_vendor_file camx camx etc/camera/camxoverridesettings.txt
 fi
 apply_vendor_file hal camera_qcom      lib64/hw/camera.qcom.so

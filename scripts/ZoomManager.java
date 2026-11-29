@@ -20,8 +20,13 @@ public final class ZoomManager {
     private static final String TAG = "GarnetZoomSmoother";
     private static final float TAU_MS = 115.0f;                  // responsive ease-out time constant
     private static final float ZOOM_OUT_ALPHA_SCALE = 0.36f;     // ultra-smooth log-zoom deceleration on zoom out
-    private static final float ZOOM_OUT_RAMP_MS = 220.0f;        // smoothstep soft-start across Wide->UW SAT handoff
-    private static final float ZOOM_OUT_MIN_RAMP = 0.20f;
+    private static final float PREWARM_HOLD_MS = 110.0f;         // IMX355 wakeup & AE/AWB convergence window
+    private static final float PREWARM_END_RATIO = 0.990f;       // subtle 1.000 -> 0.990 creep during pre-warm
+    private static final float ZOOM_OUT_RAMP_MS = 240.0f;        // smoothstep soft-start after pre-warm
+    private static final float ZOOM_OUT_MIN_RAMP = 0.12f;
+    private static final float SWITCH_ZONE_LOW = 0.96f;          // physical UW -> Wide handoff zone
+    private static final float SWITCH_ZONE_HIGH = 1.03f;
+    private static final float SWITCH_ZONE_IN_DAMP = 0.55f;      // gentler crossing on 0.6x -> 1.0x
     private static final float SNAP_EPSILON = 0.0018f;
     private static final long MIN_VSYNC_DT_MS = 4L;
     private static final long MAX_ANIM_MS = 2000L;
@@ -30,6 +35,7 @@ public final class ZoomManager {
     private static boolean isAnimating = false;
     private static float currentRatio = 0.0f;
     private static float targetRatio = 0.0f;
+    private static float animStartRatio = 0.0f;
     private static int lastMode = 0;
     private static long lastFrameTimeMs = 0L;
     private static long animStartTimeMs = 0L;
@@ -68,8 +74,9 @@ public final class ZoomManager {
                 return null;
             }
 
-            // Let camera reset / mode-init / force-reapply actions (8, 17) pass straight through.
-            if (mode == 8 || mode == 17) {
+            // Let pinch-to-zoom (2) and camera reset / mode-init / force-reapply actions (8, 17)
+            // pass straight through 1:1 so onScale() reads live mZoomRatio without lag.
+            if (mode == 2 || mode == 8 || mode == 17) {
                 stopTicker();
                 currentRatio = target;
                 targetRatio = target;
@@ -97,6 +104,7 @@ public final class ZoomManager {
                 }
                 currentRatio = cur;
                 targetRatio = target;
+                animStartRatio = cur;
                 lastMode = mode;
                 activeZm = new WeakReference<Object>(zm);
                 animStartTimeMs = now;
@@ -293,17 +301,33 @@ public final class ZoomManager {
         long totalElapsed = now - animStartTimeMs;
         float next;
         if (target <= cur) {
-            // Zoom OUT: smoothstep soft-start across Wide->UW handoff + ultra-smooth log-zoom deceleration
-            float ramp = 1.0f;
-            if (totalElapsed < ZOOM_OUT_RAMP_MS) {
-                float x = Math.max(0.0f, totalElapsed / ZOOM_OUT_RAMP_MS);
-                float s = x * x * (3.0f - 2.0f * x);
-                ramp = ZOOM_OUT_MIN_RAMP + (1.0f - ZOOM_OUT_MIN_RAMP) * s;
+            // Zoom OUT: pre-warm micro-hold for Wide->UW physical switch so IMX355 locks AE/AWB
+            // before crossing 0.99x, followed by smoothstep soft-start + log-zoom deceleration.
+            boolean wideToUw = (animStartRatio >= 0.99f && animStartRatio <= 1.05f && target < 0.96f);
+            if (wideToUw && totalElapsed < PREWARM_HOLD_MS) {
+                float p = Math.max(0.0f, totalElapsed / PREWARM_HOLD_MS);
+                float holdEnd = Math.min(animStartRatio, PREWARM_END_RATIO);
+                next = animStartRatio + (holdEnd - animStartRatio) * p;
+                if (next > cur) {
+                    next = cur;
+                }
+            } else {
+                float rampElapsed = wideToUw ? (totalElapsed - PREWARM_HOLD_MS) : (float) totalElapsed;
+                float ramp = 1.0f;
+                if (rampElapsed < ZOOM_OUT_RAMP_MS) {
+                    float x = Math.max(0.0f, rampElapsed / ZOOM_OUT_RAMP_MS);
+                    float s = x * x * (3.0f - 2.0f * x);
+                    ramp = ZOOM_OUT_MIN_RAMP + (1.0f - ZOOM_OUT_MIN_RAMP) * s;
+                }
+                alpha *= ZOOM_OUT_ALPHA_SCALE * ramp;
+                next = (float) (cur * Math.pow(target / cur, alpha));
             }
-            alpha *= ZOOM_OUT_ALPHA_SCALE * ramp;
-            next = (float) (cur * Math.pow(target / cur, alpha));
         } else {
-            // Zoom IN: responsive linear exponential ease-out
+            // Zoom IN: responsive exponential ease-out with gentler damping across UW->Wide handoff
+            boolean uwToWide = (animStartRatio < 0.96f && target >= 0.99f);
+            if (uwToWide && cur >= SWITCH_ZONE_LOW && cur <= SWITCH_ZONE_HIGH) {
+                alpha *= SWITCH_ZONE_IN_DAMP;
+            }
             next = cur + (target - cur) * alpha;
         }
 

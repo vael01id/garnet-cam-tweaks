@@ -24,7 +24,7 @@ mkdir -p "$MODPATH/apk/empty_oat"
 
 LOG="$MODPATH/patch.log"
 : > "$LOG"
-echo "=== Garnet Lens Switch Module v1.6.6 install ($(date 2>/dev/null || true)) ===" >> "$LOG"
+echo "=== Garnet Lens Switch Module v1.7.0 install ($(date 2>/dev/null || true)) ===" >> "$LOG"
 echo "ROM: $(getprop ro.build.fingerprint)" >> "$LOG"
 
 file_stamp() {
@@ -47,16 +47,9 @@ if [ "$LEGACY_OVERLAY" = "1" ]; then
 else
   ui_print "- Patching camera HAL into non-overlay staging..."
 
-  CAMX_SRC=""
-  CAMX_REL=""
-  if [ -f /vendor/etc/camera/camxoverridesettingsOfUltra.txt ]; then
-    CAMX_SRC=/vendor/etc/camera/camxoverridesettingsOfUltra.txt
-    CAMX_REL=etc/camera/camxoverridesettingsOfUltra.txt
-  elif [ -f /vendor/etc/camera/camxoverridesettings.txt ]; then
-    CAMX_SRC=/vendor/etc/camera/camxoverridesettings.txt
-    CAMX_REL=etc/camera/camxoverridesettings.txt
-  fi
-  if [ -n "$CAMX_SRC" ]; then
+  for CAMX_REL in etc/camera/camxoverridesettingsOfUltra.txt etc/camera/camxoverridesettings.txt; do
+    CAMX_SRC="/vendor/$CAMX_REL"
+    [ -f "$CAMX_SRC" ] || continue
     CAMX_DST="$MODPATH/patched_vendor/$CAMX_REL"
     if "$PATCHER" patch-camx "$CAMX_SRC" "$CAMX_DST" >> "$LOG" 2>&1; then
       file_stamp "$CAMX_SRC" > "${CAMX_DST}.src_stamp"
@@ -65,7 +58,7 @@ else
       rm -f "$CAMX_DST" "${CAMX_DST}.src_stamp"
       ui_print "  [SKIP] $(basename "$CAMX_SRC") (kept stock)"
     fi
-  fi
+  done
 
   patch_vendor_file() {
     local MODE="$1" KIND="$2" SRC="$3" DST="$4" RC=0

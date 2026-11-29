@@ -767,6 +767,13 @@ static int patch_hal_camera_qcom(uint8_t *buf, size_t sz) {
             edits++;
         }
     }
+    /* Template-aware EDGE_MODE: Photo/Preview/ZSL -> OFF (0), Video (3/4) -> FAST (1) */
+    size_t epos = 0;
+    if (find_unique(buf, sz, CAMQCOM_EDGE_CTX, sizeof(CAMQCOM_EDGE_CTX), &epos) == 1 &&
+        (epos & 3) == 0 && is_in_rx_seg(buf, sz, epos, sizeof(CAMQCOM_EDGE_CTX))) {
+        memcpy(buf + epos + 16, CAMQCOM_EDGE_REP, sizeof(CAMQCOM_EDGE_REP));
+        edits++;
+    }
     /* TF20/TF201 Luma-Only temporal blend = 0 (Chroma temporal denoising untouched) */
     size_t pos = 0;
     while ((pos = find_bytes(buf, sz, TF201_LUMA_CTX, sizeof(TF201_LUMA_CTX), pos)) != (size_t)-1) {
@@ -801,6 +808,86 @@ static int patch_hal_camera_qcom(uint8_t *buf, size_t sz) {
             };
             for (int i = 0; i < 15; i++) wr32(buf + cave + (uint64_t)i * 4, anr_cave[i]);
             wr32(buf + cave + 60, arm64_b(cave + 60, hook_pc + 4, 0));
+            wr32(buf + hook_pc, arm64_b(hook_pc, cave, 0));
+            edits++;
+        }
+    }
+    /* Titan640 (SM7435 / garnet) IPETF121Titan640::PackIQRegisterSetting GCam-style multi-scale Luma temporal NR:
+     * Pass 0 (Full): 25% (>>2) Luma temporal blend (crisp micro-detail, calmer fine grain, 0 smear)
+     * Pass 1 (DS4):  50% (>>1) Luma temporal blend (clean mid-frequencies)
+     * Pass 2/3 (DS16/DS64): 100% stock temporal NR (silky flat surfaces & shadows); Chroma 100% on all passes. */
+    size_t t640_pos = 0;
+    if (find_unique(buf, sz, TF121_HOOK_CTX, sizeof(TF121_HOOK_CTX), &t640_pos) == 1 &&
+        (t640_pos & 3) == 0 && is_in_rx_seg(buf, sz, t640_pos, sizeof(TF121_HOOK_CTX))) {
+        uint64_t hook_pc = t640_pos + 20, cave = 0;
+        if (alloc_rx_cave_for(buf, sz, hook_pc, 16, 0x80, &cave) == 0) {
+            static const uint32_t tf121_cave[27] = {
+                0xb4000357u, /* cbz  x23, done               */
+                0xaa1703e8u, /* mov  x8, x23                 */
+                0x52800049u, /* mov  w9, #2 (Full=>>2,DS4=>>1)*/
+                0x3945210du, /* ldrb w13, [x8, #0x148]       */
+                0x1ac925adu, /* lsr  w13, w13, w9            */
+                0x3905210du, /* strb w13, [x8, #0x148]       */
+                0x3945250du, /* ldrb w13, [x8, #0x149]       */
+                0x1ac925adu, /* lsr  w13, w13, w9            */
+                0x3905250du, /* strb w13, [x8, #0x149]       */
+                0x3945d10du, /* ldrb w13, [x8, #0x174]       */
+                0x1ac925adu, /* lsr  w13, w13, w9            */
+                0x3905d10du, /* strb w13, [x8, #0x174]       */
+                0x9105410au, /* add  x10, x8, #0x150         */
+                0x5280012bu, /* mov  w11, #9                 */
+                0xb940014du, /* ldr  w13, [x10]              */
+                0x12009daeu, /* and  w14, w13, #0x00ff00ff   */
+                0x1ac925ceu, /* lsr  w14, w14, w9            */
+                0x120099ceu, /* and  w14, w14, #0x007f007f   */
+                0x12089dadu, /* and  w13, w13, #0xff00ff00   */
+                0x2a0e01adu, /* orr  w13, w13, w14           */
+                0xb800454du, /* str  w13, [x10], #4          */
+                0x7100056bu, /* subs w11, w11, #1            */
+                0x54ffff01u, /* b.ne inner                   */
+                0x9105e108u, /* add  x8, x8, #0x178          */
+                0x71000529u, /* subs w9, w9, #1              */
+                0x54fffd41u, /* b.ne outer                   */
+                0x2a1f03f4u  /* mov  w20, wzr (orig)         */
+            };
+            for (int i = 0; i < 27; i++) wr32(buf + cave + (uint64_t)i * 4, tf121_cave[i]);
+            wr32(buf + cave + 108, arm64_b(cave + 108, hook_pc + 4, 0));
+            wr32(buf + hook_pc, arm64_b(hook_pc, cave, 0));
+            edits++;
+        }
+    }
+    /* Titan640 (SM7435 / garnet) IPEANR121Titan640::PackIQRegisterSetting frequency-selective spatial NR:
+     * Bypass Luma spatial NR ONLY on Pass 0 (Full) & Pass 1 (DS4) so fine/mid detail has 0 watercolor;
+     * leave Pass 2 (DS16) & Pass 3 (DS64) active to remove coarse shadow/wall blotches like GCam. */
+    size_t a640_pos = 0;
+    if (find_unique(buf, sz, ANR121_HOOK_CTX, sizeof(ANR121_HOOK_CTX), &a640_pos) == 1 &&
+        (a640_pos & 3) == 0 && is_in_rx_seg(buf, sz, a640_pos, sizeof(ANR121_HOOK_CTX))) {
+        uint64_t hook_pc = a640_pos + 16, cave = 0;
+        if (alloc_rx_cave_for(buf, sz, hook_pc, 16, 0x60, &cave) == 0) {
+            static const uint32_t anr121_cave[20] = {
+                0xf9401a68u, /* ldr  x8, [x19, #0x30]        */
+                0xb4000248u, /* cbz  x8, done                */
+                0x2a1903e9u, /* mov  w9, w25                 */
+                0x34000209u, /* cbz  w9, done                */
+                0x5280004au, /* mov  w10, #2 (Full & DS4)    */
+                0x7100093fu, /* cmp  w9, #2                  */
+                0x1a8a9129u, /* csel w9, w9, w10, ls         */
+                0xb941150au, /* ldr  w10, [x8, #0x114]       */
+                0x321f014au, /* orr  w10, w10, #0x2          */
+                0xb901150au, /* str  w10, [x8, #0x114]       */
+                0xb940b90au, /* ldr  w10, [x8, #0xb8]        */
+                0x3200014au, /* orr  w10, w10, #0x1          */
+                0xb900b90au, /* str  w10, [x8, #0xb8]        */
+                0xb940050au, /* ldr  w10, [x8, #0x4]         */
+                0x3200014au, /* orr  w10, w10, #0x1          */
+                0xb900050au, /* str  w10, [x8, #0x4]         */
+                0x91147108u, /* add  x8, x8, #0x51c          */
+                0x71000529u, /* subs w9, w9, #1              */
+                0x54fffea1u, /* b.ne loop                    */
+                0x3940ab88u  /* ldrb w8, [x28, #0x2a]        */
+            };
+            for (int i = 0; i < 20; i++) wr32(buf + cave + (uint64_t)i * 4, anr121_cave[i]);
+            wr32(buf + cave + 80, arm64_b(cave + 80, hook_pc + 4, 0));
             wr32(buf + hook_pc, arm64_b(hook_pc, cave, 0));
             edits++;
         }
@@ -978,7 +1065,7 @@ static int cmd_patch_hal(const char *kind, const char *src, const char *dst) {
 }
 
 /* =========================================================================
- * 5b. Chromatix7 triglGAV1 AWB Gain-Adjust Patcher (OV64B40 Wide & IMX355 UW)
+ * 5b. Chromatix7 triglGAV1 AWB + cc13_ope CCM Patcher (OV64B40 Wide & IMX355 UW)
  * ========================================================================= */
 typedef struct {
     char kind[8];
@@ -987,13 +1074,23 @@ typedef struct {
     double r_max, b_min;
     int check_cct_tail;
     double r_mul, b_mul;
+    /* Row-sum-1.0 left-multiply residual CCM (C_new = ccm * C_stock) */
+    double ccm[9];
 } TunedWbSpec;
 
 static const TunedWbSpec TUNED_WB_SPECS[] = {
-    /* OV64B40 Main Cam: remove purple tint cleanly while keeping subtle natural warmth */
-    { "wide",  4, 150, 1.25, 0.75, 0, 0.980, 0.983 },
-    /* IMX355 UltraWide Global: matched to OV64B40 Main Cam warmth & tint */
-    { "ultra", 1, 200, 1.15, 0.80, 1, 0.998, 0.954 },
+    /* OV64B40 Main Cam: clean neutral WB + ColorChecker24 0.86x CCM vibrance (1.29x -> ~1.06x flagship natural) */
+    { "wide",  4, 150, 1.25, 0.75, 0, 0.996, 0.990, {
+        +0.8898, +0.1001, +0.0101,
+        +0.0298, +0.9601, +0.0101,
+        +0.0298, +0.1001, +0.8701
+    }},
+    /* IMX355 UltraWide Global: conservative real-world WB + 0.86x CCM vibrance & R/G skin-hue alignment */
+    { "ultra", 1, 200, 1.15, 0.80, 1, 1.015, 0.975, {
+        +0.9758, +0.0141, +0.0101,
+        +0.0040, +0.9859, +0.0101,
+        +0.0298, +0.1001, +0.8701
+    }},
 };
 
 static float rdf32(const uint8_t *p) {
@@ -1063,6 +1160,54 @@ static int find_trigl_gav1_table(const uint8_t *buf, size_t sz, const TunedWbSpe
     return 1;
 }
 
+static size_t patch_cc13_ope_matrices(uint8_t *buf, size_t sz, const double M[9]) {
+    if (find_bytes(buf, sz, (const uint8_t *)"cc13_ope", 8, 0) == (size_t)-1) return 0;
+    static const uint8_t ZERO12[12] = {0,0,0,0, 0,0,0,0, 0,0,0,0};
+    size_t patched = 0, pos = 0x100000;
+    while (pos + 12 <= sz - 4) {
+        size_t z = find_bytes(buf, sz - 4, ZERO12, 12, pos);
+        if (z == (size_t)-1) break;
+        if (z >= 36) {
+            size_t off = z - 36;
+            float c[9];
+            for (int i = 0; i < 9; i++) c[i] = rdf32(buf + off + (size_t)i * 4);
+            if (c[0] >= 1.02f && c[0] <= 2.8f &&
+                c[4] >= 1.02f && c[4] <= 2.8f &&
+                c[8] >= 1.02f && c[8] <= 2.8f) {
+                float r0 = c[0] + c[1] + c[2];
+                float r1 = c[3] + c[4] + c[5];
+                float r2 = c[6] + c[7] + c[8];
+                if (r0 >= 0.985f && r0 <= 1.015f &&
+                    r1 >= 0.985f && r1 <= 1.015f &&
+                    r2 >= 0.985f && r2 <= 1.015f) {
+                    int ok = 1, nz = 0;
+                    static const int oidx[6] = {1, 2, 3, 5, 6, 7};
+                    for (int k = 0; k < 6; k++) {
+                        float v = c[oidx[k]];
+                        if (v < -1.6f || v > 0.8f) { ok = 0; break; }
+                        if (v > 0.01f || v < -0.01f) nz++;
+                    }
+                    if (ok && nz >= 4) {
+                        for (int r = 0; r < 3; r++) {
+                            for (int col = 0; col < 3; col++) {
+                                double sum = M[r * 3 + 0] * (double)c[0 * 3 + col] +
+                                             M[r * 3 + 1] * (double)c[1 * 3 + col] +
+                                             M[r * 3 + 2] * (double)c[2 * 3 + col];
+                                wrf32(buf + off + (size_t)(r * 3 + col) * 4, (float)sum);
+                            }
+                        }
+                        patched++;
+                        pos = z + 12;
+                        continue;
+                    }
+                }
+            }
+        }
+        pos = z + 1;
+    }
+    return patched;
+}
+
 static int cmd_patch_tuned(const char *kind, const char *src, const char *dst) {
     const TunedWbSpec *sp = (const TunedWbSpec *)0;
     for (size_t i = 0; i < ARRAY_LEN(TUNED_WB_SPECS); i++) {
@@ -1099,13 +1244,15 @@ static int cmd_patch_tuned(const char *kind, const char *src, const char *dst) {
         wrf32(buf + cct_off + 16, (float)((double)rdf32(buf + cct_off + 16) * sp->b_mul));
         patched++;
     }
+    size_t ccm_patched = patch_cc13_ope_matrices(buf, sz, sp->ccm);
     wr32(buf + sz - 4, crc32_calc(buf, sz - 4));
 
     int rc = write_file_all(dst, buf, sz);
     free_buf(buf, sz + 4096);
     if (rc != 0) { xputs(2, "ERR: failed to write tuned output\n"); return 1; }
     xputs(1, "[OK] tuned "); xputs(1, kind); xputs(1, ": patched ");
-    xput_u32(1, (uint32_t)patched); xputs(1, " triglGAV1 entries\n");
+    xput_u32(1, (uint32_t)patched); xputs(1, " WB + ");
+    xput_u32(1, (uint32_t)ccm_patched); xputs(1, " cc13_ope CCM matrices\n");
     return 0;
 }
 
@@ -1373,6 +1520,65 @@ static int apply_dex_meth_rules(uint8_t *dex, size_t dlen) {
     return edits;
 }
 
+/* Bypass B0 vendor-tag availability gate before applySATUltraWideLDC() so
+ * xiaomi.distortion.ultraWideDistortionEnable (0x81170002) is written on 0.6x SAT.
+ * ProGuard-independent: resolves "applySATUltraWideLDC" method_id dynamically. */
+static int apply_sat_uw_ldc_bypass(uint8_t *dex, size_t dlen) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+    uint32_t sid_m = dex_find_str_id(dex, dlen, &dv, "applySATUltraWideLDC");
+    if (sid_m == 0xFFFFFFFFu) return 0;
+
+    int edits = 0;
+    for (uint32_t i = 0; i < dv.cls_sz; i++) {
+        size_t co = (size_t)dv.cls_off + (size_t)i * 32;
+        if (co + 32 > dlen) break;
+        uint32_t cdata = rd32(dex + co + 24);
+        if (!cdata) continue;
+        size_t p = cdata;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        for (int grp = 0; grp < 2; grp++) {
+            uint32_t cnt = (grp == 0) ? dm : vm;
+            for (uint32_t k = 0; k < cnt; k++) {
+                read_uleb128(dex, dlen, &p);
+                read_uleb128(dex, dlen, &p);
+                uint32_t coff = read_uleb128(dex, dlen, &p);
+                if (!coff || (size_t)coff + 16 > dlen) continue;
+                size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+                if (clen < 40 || (size_t)coff + 16 + clen > dlen) continue;
+                uint8_t *code = dex + coff + 16;
+                for (size_t j = 0; j + 40 <= clen; ) {
+                    if (code[j] == 0x38 && code[j + 2] == 0x15 && code[j + 3] == 0x00 &&
+                        code[j + 4] == 0x62 &&
+                        code[j + 8] == 0x6e && code[j + 9] == 0x10 && code[j + 13] == 0x00 &&
+                        code[j + 14] == 0x0c &&
+                        code[j + 16] == 0x6e && code[j + 17] == 0x20 && code[j + 21] == 0x00 &&
+                        code[j + 22] == 0x0a &&
+                        code[j + 24] == 0x38 && code[j + 26] == 0x09 && code[j + 27] == 0x00 &&
+                        code[j + 28] == 0x71 && code[j + 29] == 0x00 &&
+                        code[j + 32] == 0x00 && code[j + 33] == 0x00 &&
+                        code[j + 34] == 0x0c &&
+                        code[j + 36] == 0x6e && code[j + 37] == 0x30) {
+                        uint32_t mid = rd16(code + j + 38);
+                        if (mid < dv.meth_cnt && (size_t)dv.meth_off + (size_t)mid * 8 + 8 <= dlen &&
+                            rd32(dex + dv.meth_off + (size_t)mid * 8 + 4) == sid_m) {
+                            memset(code + j + 24, 0, 4);
+                            edits++;
+                            j += 40;
+                            continue;
+                        }
+                    }
+                    size_t step = dex_insn_step(code, clen, j);
+                    if (!step) break;
+                    j += step;
+                }
+            }
+        }
+    }
+    return edits;
+}
+
 /* ProGuard-independent dynamic DEX patcher (HyperOS 4, Universal Leica & native MiuiCam).
  * Preserves native AlgoUp / LocalParallel while fixing SAT roleId, VideoSAT/PhotoSAT,
  * ZoomManager smoother trampoline, ZoomRatioToggleView AnimatorSet, Garnet quick-zoom buttons,
@@ -1404,14 +1610,13 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
                        mid_forName < 0x10000u && mid_getMeth < 0x10000u && mid_invoke < 0x10000u &&
                        mid_fValOf < 0x10000u && mid_iValOf < 0x10000u);
 
-    uint32_t mid_sharp   = dex_find_meth_id(dex, dlen, &dv, "Lcom/android/camera2/compat/MiCameraCompatBaseImpl;", "applySharpness");
     uint32_t mid_uwldc   = dex_find_meth_id(dex, dlen, &dv, "Lcom/android/camera2/compat/MiCameraCompatBaseImpl;", "applyUltraWideLDC");
 
     uint32_t sharp_def_mid = 0xFFFFFFFFu, sat_cls_idx = 0xFFFFFFFFu;
     uint16_t sat_dbg_fld = 0;
     uint8_t  have_sat_dbg = 0;
-    uint32_t u0_coff = 0, h0_coff = 0;
-    int u0_cnt = 0, h0_cnt = 0;
+    uint32_t h0_coff = 0;
+    int h0_cnt = 0;
 
     /* Pass 1: single-method string/API patches & capture cross-method anchors */
     for (uint32_t i = 0; i < dv.cls_sz; i++) {
@@ -1487,14 +1692,6 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
                             j += st;
                         }
                     }
-                }
-                /* 8a. Candidate applySharpness wrapper (len == 32) */
-                if (mid_sharp != 0xFFFFFFFFu && clen == 32 &&
-                    code[0] == 0x39 && code[1] == 0x01 && code[2] == 0x03 && code[3] == 0x00 &&
-                    code[4] == 0x0e && code[5] == 0x00 && code[6] == 0x52 && code[7] == 0x22 &&
-                    code[10] == 0x12 && code[11] == 0xf0 && code[12] == 0x32 && code[13] == 0x02 &&
-                    code[14] == 0x09 && code[15] == 0x00 && dex_code_has_invoke(code, clen, mid_sharp, 0)) {
-                    u0_coff = coff; u0_cnt++;
                 }
                 /* 9a. Candidate applyUltraWideLDC wrapper (len == 54) */
                 if (mid_uwldc != 0xFFFFFFFFu && clen == 54 &&
@@ -1708,12 +1905,7 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
         }
     }
 
-    /* Commit unique single-candidate wrappers (8 & 9) */
-    if (u0_cnt == 1) {
-        static const uint8_t rep_u0[6] = {0x3b, 0x02, 0x03, 0x00, 0x12, 0x02};
-        memcpy(dex + u0_coff + 16 + 10, rep_u0, sizeof(rep_u0));
-        edits++;
-    }
+    /* Commit unique single-candidate wrapper (9: applyUltraWideLDC) */
     if (h0_cnt == 1) {
         memset(dex + h0_coff + 16 + 30, 0, 4);
         edits++;
@@ -1783,6 +1975,8 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
 
     /* 5 & 6. Universal VideoSAT maxZoom 12.0f->10.0f & ~500ms spline timing (Common) */
     edits += apply_pat_rules(dex, dlen, &DEX_PAT_RULES[DEX_DYNAMIC_COMMON_IDX], DEX_DYNAMIC_COMMON_CNT);
+    /* 7. Unlock SAT UltraWide LDC (applySATUltraWideLDC B0 gate bypass) */
+    edits += apply_sat_uw_ldc_bypass(dex, dlen);
     return edits;
 }
 
@@ -1959,7 +2153,8 @@ static int cmd_patch_apk(const char *src, const char *dst) {
         }
         int pe = apply_pat_rules(dex, ze.csz, DEX_PAT_RULES, ARRAY_LEN(DEX_PAT_RULES));
         int me = apply_dex_meth_rules(dex, ze.csz);
-        int e = pe + me;
+        int se = apply_sat_uw_ldc_bypass(dex, ze.csz);
+        int e = pe + me + se;
         if (find_bytes(dex, ze.csz, RULE_BLOB + DEX_A0_TRAMPOLINE_OFF, 20, 0) != (size_t)-1) {
             smoother_hooked = 1;
         }

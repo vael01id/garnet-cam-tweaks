@@ -133,8 +133,22 @@ static const uint8_t RULE_BLOB[2163] = {
 /* ---- HAL pattern rules ---- */
 static const PatRule CAMQCOM_RULES[] = {
     {   0,  28, 12,   28,   4}, /* 0xfda2d0: QSAT / multi-cam bypass */
-    {  32,  28, 12,   60,   4}, /* 0x665968: ConstructDefaultRequestSettings EDGE_MODE -> OFF (0) */
     {  64,  36, 12,  100,  12}, /* 0x665a88: ConstructDefaultRequestSettings NR_MODE -> FAST (1) */
+};
+
+/* ConstructDefaultRequestSettings ANDROID_EDGE_MODE (0x66595c..0x66597f):
+ * Photo/Preview/ZSL -> OFF (0, no oversharpening halo), Video (3/4) -> FAST (1, crisp after EIS). */
+static const uint8_t CAMQCOM_EDGE_CTX[36] = {
+    0xe9,0xe7,0x05,0xb9, 0x09,0x65,0x47,0xb9, 0xff,0xfb,0x05,0xb9, 0x29,0x06,0x00,0x34,
+    0xbf,0x16,0x00,0x71, 0x80,0x02,0x00,0x54, 0xbf,0x0a,0x00,0x71, 0x61,0x04,0x00,0x54,
+    0xea,0x03,0x1f,0xaa
+};
+static const uint8_t CAMQCOM_EDGE_REP[20] = {
+    0xbf,0x0e,0x00,0x71, /* cmp w21, #3 (VIDEO_RECORD)   */
+    0xa0,0x04,0x00,0x54, /* b.eq +0x94  (EDGE_MODE=FAST) */
+    0xbf,0x12,0x00,0x71, /* cmp w21, #4 (VIDEO_SNAPSHOT) */
+    0xa1,0x05,0x00,0x54, /* b.ne +0xb4  (EDGE_MODE=OFF)  */
+    0x22,0x00,0x00,0x14  /* b    +0x88  (EDGE_MODE=FAST) */
 };
 
 /* Titan480/570 TF20/TF201: zero Luma temporal blend (a2MaxY/a2MinY/constBlendY=0), keep Chroma active */
@@ -153,6 +167,22 @@ static const uint8_t TF201_LUMA_REP[] = {
 static const uint8_t ANR101_HOOK_CTX[] = {
     0xe7,0x58,0x0a,0x91,0x28,0x00,0x80,0x52,0xbc,0xfe,0xff,0x17,0xf3,0x03,0x1f,0x2a,
     0xf4,0x33,0x40,0xf9,0x88,0x16,0x40,0xf9,0xa9,0x83,0x5e,0xf8
+};
+
+/* Titan640 (SM7435 / garnet) IPETF121Titan640::PackIQRegisterSetting exit hook (0xc432c4):
+ * scale Luma temporal blend (Pass 0 Full=25%, Pass 1 DS4=50%, DS16/DS64=100%); Chroma untouched. */
+static const uint8_t TF121_HOOK_CTX[40] = {
+    0xf8,0x5f,0x43,0xa9,0xfa,0x67,0x42,0xa9,0xfc,0x6f,0x41,0xa9,0xfd,0x7b,0xc6,0xa8,
+    0xc0,0x03,0x5f,0xd6,0xf4,0x03,0x1f,0x2a,0x28,0x17,0x40,0xf9,0xa9,0x03,0x5f,0xf8,
+    0x1f,0x01,0x09,0xeb,0x60,0xfe,0xff,0x54
+};
+
+/* Titan640 (SM7435 / garnet) IPEANR121Titan640::PackIQRegisterSetting post-pack hook (0xc3a040):
+ * bypass Luma spatial NR (YLPF + DCBlend2 + RNF Luma) on Full & DS4 only; DS16/DS64 + Chroma active. */
+static const uint8_t ANR121_HOOK_CTX[40] = {
+    0x1f,0x04,0x76,0xf2,0x81,0x15,0x00,0x54,0x34,0x00,0x80,0x52,0x98,0x00,0x00,0x14,
+    0x88,0xab,0x40,0x39,0xe8,0x00,0x28,0x37,0xc8,0x02,0x40,0xb9,0xa8,0x00,0x00,0x34,
+    0x88,0xaa,0x40,0xb9,0x1f,0x05,0x00,0x71
 };
 
 static const PatRule MCREPROCRT_RULES[] = {
@@ -215,8 +245,7 @@ static const PatRule DEX_PAT_RULES[] = {
     {1249,   6,  0, 1255,   6}, /* Common;->l0 (VideoSAT maxZoom 12.0f -> 10.0f) [also Tier-2 dynamic] */
     {1261,  32,  0, 1293,  32}, /* Common;->M0()[F (smooth ~500ms ease-out spline timing) [also Tier-2 dynamic] */
     {1325,  12,  4,  372,   4}, /* LZa/g;->i (graceful fallback, no IllegalStateException) */
-    {1337,  16,  0, 1353,   8}, /* Lw5/e;->V (default sharpness 1 -> 0 anti-oversharpen) */
-    {1361,  24,  6, 1385,  10}, /* Lw5/E;->u0 (apply sharpness=0 in Video+Photo; keep Pro manual) */
+    {1337,  16,  0, 1353,   8}, /* Lw5/e;->V (default Photo sharpness 1 -> 0 anti-oversharpen; Video stays unforced) */
     {1395,  20,  8,  372,   4}, /* Lw5/E;->H0 (bypass B0 check so applyUltraWideLDC sends level=1) */
     {1415,  20,  8,  372,   4}, /* BaseModule;->updateUltraWideLDC (bypass B0 check for SAT UW LDC) */
     {1435,  24,  4, 1459, 196}, /* video/z;->k (H.264 bitrate: 20M->40M, 50M->60M) */
@@ -245,8 +274,10 @@ static const char CAMX_KEYS_FLAT[] =
     "enableExposureTimeMatch=TRUE\0"
     "multiCameraSWFrameSyncType=SOFSync\0"
     "isNCSFlushFenceJobEnabled=TRUE\0"
-    "disableTFRefinement=FALSE\0"
+    "enableMCTF=FALSE\0"
+    "enableIPEAutoNoiseReduction=FALSE\0"
+    "disableTFRefinement=TRUE\0"
     "enableLDC=TRUE\0";
-#define NCAMX_KEYS 13
+#define NCAMX_KEYS 15
 
 #endif /* GARNET_PATCH_RULES_H */
