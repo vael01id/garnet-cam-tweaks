@@ -32,7 +32,7 @@ Universal, **zero-overlay anti-bootloop** Magisk / KernelSU / APatch module to f
 - **60fps support:** `1080p60` enabled on Wide / VideoSAT, with automatic safe fallback to `1080p30` + EIS on UltraWide, Front, and Macro.
 
 ## Installation
-1. Download `garnet-lens-switch-module-v1.6.5.zip` from [Releases](https://github.com/vael01id/garnet-switch-lens-module/releases/latest) (or `dist/garnet-lens-switch-module-v1.6.5.zip`).
+1. Download `garnet-lens-switch-module-v1.6.6.zip` from [Releases](https://github.com/vael01id/garnet-switch-lens-module/releases/latest) (or `dist/garnet-lens-switch-module-v1.6.6.zip`).
 2. If you previously used **Klee Zoom Mod** (LSPosed / Vector), disable or remove `com.android.camera` from its scope to avoid double-hooking `ZoomManager`.
 3. Flash in Magisk Manager / KernelSU / APatch and reboot. Inspect `/data/adb/modules/garnet_oos16_uw_fix/patch.log` after boot if needed.
 

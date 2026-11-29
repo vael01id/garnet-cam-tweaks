@@ -1595,13 +1595,15 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
                     uint8_t p1_reg = (uint8_t)(regs - 2);
                     for (size_t j = 20; j + 90 <= clen && j <= 140; j += 2) {
                         if (code[j] == 0x22 && code[j + 4] == 0x1a && code[j + 8] == 0x70 && code[j + 9] == 0x20 &&
+                            code[j + 14] == 0x02 && code[j + 16] == p1_reg && code[j + 17] == 0x00 &&
                             code[j + 24] == 0x1a && code[j + 80] == 0x1a &&
                             rd16(code + j + 82) == (uint16_t)sid_zm_cls &&
                             code[j + 84] == 0x71 && code[j + 85] == 0x30) {
                             uint8_t vA = code[j + 1], vB = code[j + 5], vC = code[j + 25], vD = code[j + 81];
-                            if (vA >= 2 && vA < 16 && vB >= 2 && vB < 16 && vC >= 2 && vC < 16 && vD >= 2 && vD < 16 &&
+                            if (code[j + 15] == vB &&
+                                vA >= 2 && vA < 16 && vB >= 2 && vB < 16 && vC >= 2 && vC < 16 && vD >= 2 && vD < 16 &&
                                 vA != vB && vA != vC && vA != vD && vB != vC && vB != vD && vC != vD) {
-                                uint8_t tr[78] = {
+                                uint8_t tr[82] = {
                                     0x1a, vD, (uint8_t)sid_zm_cls, (uint8_t)(sid_zm_cls >> 8),
                                     0x71, 0x10, (uint8_t)mid_forName, (uint8_t)(mid_forName >> 8), vD, 0x00,
                                     0x0c, vA,
@@ -1624,9 +1626,10 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
                                     0x6e, 0x30, (uint8_t)mid_invoke, (uint8_t)(mid_invoke >> 8),
                                     (uint8_t)(vA | (vC << 4)), vB,
                                     0x0c, vA,
-                                    0x38, vA, 0x04, 0x00,
-                                    0x12, (uint8_t)(0x10u | vA),
-                                    0x0f, vA
+                                    0x38, vA, 0x04, 0x00,             /* if-eqz vA, +4 (to byte 78) */
+                                    0x12, (uint8_t)(0x10u | vA),      /* const/4 vA, #1 */
+                                    0x0f, vA,                         /* return vA */
+                                    0x02, vB, p1_reg, 0x00            /* restore float p1 into vB for fallthrough */
                                 };
                                 memcpy(code + j, tr, sizeof(tr));
                                 memset(code + j + sizeof(tr), 0, 90 - sizeof(tr));
