@@ -1115,6 +1115,7 @@ static int cmd_patch_tuned(const char *kind, const char *src, const char *dst) {
 typedef struct {
     uint32_t str_cnt, str_off;
     uint32_t type_cnt, type_off;
+    uint32_t proto_cnt, proto_off;
     uint32_t meth_cnt, meth_off;
     uint32_t cls_sz, cls_off;
 } DexView;
@@ -1133,10 +1134,11 @@ static const uint8_t DEX_INSN_W[256] = {
 
 static int dex_parse_view(const uint8_t *dex, size_t dlen, DexView *dv) {
     if (dlen < 112 || memcmp(dex, "dex\n", 4) != 0) return 0;
-    dv->str_cnt  = rd32(dex + 56); dv->str_off  = rd32(dex + 60);
-    dv->type_cnt = rd32(dex + 64); dv->type_off = rd32(dex + 68);
-    dv->meth_cnt = rd32(dex + 88); dv->meth_off = rd32(dex + 92);
-    dv->cls_sz   = rd32(dex + 96); dv->cls_off  = rd32(dex + 100);
+    dv->str_cnt   = rd32(dex + 56); dv->str_off   = rd32(dex + 60);
+    dv->type_cnt  = rd32(dex + 64); dv->type_off  = rd32(dex + 68);
+    dv->proto_cnt = rd32(dex + 72); dv->proto_off = rd32(dex + 76);
+    dv->meth_cnt  = rd32(dex + 88); dv->meth_off  = rd32(dex + 92);
+    dv->cls_sz    = rd32(dex + 96); dv->cls_off   = rd32(dex + 100);
     return 1;
 }
 
@@ -1181,22 +1183,71 @@ static uint32_t dex_find_str_id(const uint8_t *dex, size_t dlen, const DexView *
     return 0xFFFFFFFFu;
 }
 
-static uint32_t dex_find_meth_id(const uint8_t *dex, size_t dlen, const DexView *dv, const char *cls, const char *mth) {
-    uint32_t cls_sid = dex_find_str_id(dex, dlen, dv, cls);
-    uint32_t mth_sid = dex_find_str_id(dex, dlen, dv, mth);
-    if (cls_sid == 0xFFFFFFFFu || mth_sid == 0xFFFFFFFFu) return 0xFFFFFFFFu;
-    uint32_t cls_tid = 0xFFFFFFFFu;
+static uint32_t dex_find_type_id(const uint8_t *dex, size_t dlen, const DexView *dv, const char *desc) {
+    uint32_t sid = dex_find_str_id(dex, dlen, dv, desc);
+    if (sid == 0xFFFFFFFFu) return 0xFFFFFFFFu;
     for (uint32_t t = 0; t < dv->type_cnt; t++) {
         if ((size_t)dv->type_off + (size_t)t * 4 + 4 > dlen) break;
-        if (rd32(dex + dv->type_off + (size_t)t * 4) == cls_sid) { cls_tid = t; break; }
+        if (rd32(dex + dv->type_off + (size_t)t * 4) == sid) return t;
     }
-    if (cls_tid == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+    return 0xFFFFFFFFu;
+}
+
+static int dex_meth_shorty_eq(const uint8_t *dex, size_t dlen, const DexView *dv,
+                              uint32_t midx, const char *shorty) {
+    if (midx >= dv->meth_cnt || (size_t)dv->meth_off + (size_t)midx * 8 + 8 > dlen) return 0;
+    uint16_t pidx = rd16(dex + dv->meth_off + (size_t)midx * 8 + 2);
+    if (pidx >= dv->proto_cnt || (size_t)dv->proto_off + (size_t)pidx * 12 + 12 > dlen) return 0;
+    uint32_t shorty_sid = rd32(dex + dv->proto_off + (size_t)pidx * 12);
+    return dex_str_eq(dex, dlen, dv, shorty_sid, shorty);
+}
+
+static uint32_t dex_find_meth_id_shorty(const uint8_t *dex, size_t dlen, const DexView *dv,
+                                        const char *cls, const char *mth, const char *shorty) {
+    uint32_t cls_tid = dex_find_type_id(dex, dlen, dv, cls);
+    uint32_t mth_sid = dex_find_str_id(dex, dlen, dv, mth);
+    if (cls_tid == 0xFFFFFFFFu || mth_sid == 0xFFFFFFFFu) return 0xFFFFFFFFu;
     for (uint32_t m = 0; m < dv->meth_cnt; m++) {
         size_t mo = (size_t)dv->meth_off + (size_t)m * 8;
         if (mo + 8 > dlen) break;
-        if (rd16(dex + mo) == cls_tid && rd32(dex + mo + 4) == mth_sid) return m;
+        if (rd16(dex + mo) == cls_tid && rd32(dex + mo + 4) == mth_sid) {
+            if (!shorty || dex_meth_shorty_eq(dex, dlen, dv, m, shorty)) return m;
+        }
     }
     return 0xFFFFFFFFu;
+}
+
+static uint32_t dex_find_meth_id(const uint8_t *dex, size_t dlen, const DexView *dv, const char *cls, const char *mth) {
+    return dex_find_meth_id_shorty(dex, dlen, dv, cls, mth, (const char *)0);
+}
+
+/* Match Xiaomi single-key XOR-obfuscated com.mi.device.* descriptors (e.g. com.mi.device.Garnet). */
+static int dex_is_xor_device_cls(const uint8_t *dex, size_t dlen, const DexView *dv,
+                                 uint32_t csidx, const char *expected) {
+    size_t len = 0;
+    const uint8_t *s = dex_get_str(dex, dlen, dv, csidx, &len);
+    size_t elen = xstrlen(expected);
+    if (!s || len < elen + 2 || s[0] != 'L' || s[len - 1] != ';') return 0;
+    size_t p = 1, end = len - 1, idx = 0;
+    uint16_t key = 0;
+    while (p < end && idx < elen) {
+        uint16_t cp = 0;
+        uint8_t b0 = s[p++];
+        if (b0 < 0x80u) {
+            cp = b0;
+        } else if ((b0 & 0xE0u) == 0xC0u && p < end) {
+            cp = (uint16_t)(((b0 & 0x1Fu) << 6) | (s[p++] & 0x3Fu));
+        } else if ((b0 & 0xF0u) == 0xE0u && p + 1 < end) {
+            uint8_t b1 = s[p++], b2 = s[p++];
+            cp = (uint16_t)(((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu));
+        } else {
+            return 0;
+        }
+        if (idx == 0) key = cp ^ (uint16_t)(uint8_t)expected[0];
+        if ((cp ^ key) != (uint16_t)(uint8_t)expected[idx]) return 0;
+        idx++;
+    }
+    return (p == end && idx == elen);
 }
 
 static const uint8_t *dex_class_type_str(const uint8_t *dex, size_t dlen, const DexView *dv,
@@ -1322,10 +1373,11 @@ static int apply_dex_meth_rules(uint8_t *dex, size_t dlen) {
     return edits;
 }
 
-/* ProGuard-independent dynamic DEX patcher (HyperOS 4 & universal MiuiCamera support).
- * Preserves native AlgoUp / LocalParallel / Garnet device features while fixing SAT roleId,
- * VideoSAT/PhotoSAT enablement, anti-oversharpening, 0.6x UW LDC, and cooler video bitrates. */
-static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors) {
+/* ProGuard-independent dynamic DEX patcher (HyperOS 4, Universal Leica & native MiuiCam).
+ * Preserves native AlgoUp / LocalParallel while fixing SAT roleId, VideoSAT/PhotoSAT,
+ * ZoomManager smoother trampoline, ZoomRatioToggleView AnimatorSet, Garnet quick-zoom buttons,
+ * anti-oversharpening, 0.6x UW LDC, and thermally balanced video bitrates. */
+static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, int *out_smoother_hooked) {
     DexView dv;
     if (!dex_parse_view(dex, dlen, &dv)) return 0;
     int edits = 0;
@@ -1336,6 +1388,22 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors) {
     uint32_t sid_satldc  = dex_find_str_id(dex, dlen, &dv, "setSATUltraWideLDC: ");
     uint32_t sid_h264    = dex_find_str_id(dex, dlen, &dv, "setupRecorder: H264 bitrate = ");
     uint32_t sid_hevc    = dex_find_str_id(dex, dlen, &dv, "HEVC: no pre-defined bitrate for ");
+    uint32_t sid_zm_upd  = dex_find_str_id(dex, dlen, &dv, "onZoomingActionUpdate(): changed from ");
+    uint32_t sid_zm_cls  = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_str_id(dex, dlen, &dv, "ZoomManager") : 0xFFFFFFFFu;
+    uint32_t sid_apply   = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_str_id(dex, dlen, &dv, "apply") : 0xFFFFFFFFu;
+    uint32_t tid_obj     = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_type_id(dex, dlen, &dv, "Ljava/lang/Object;") : 0xFFFFFFFFu;
+    uint32_t tid_cls_arr = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_type_id(dex, dlen, &dv, "[Ljava/lang/Class;") : 0xFFFFFFFFu;
+    uint32_t tid_obj_arr = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_type_id(dex, dlen, &dv, "[Ljava/lang/Object;") : 0xFFFFFFFFu;
+    uint32_t mid_forName = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/Class;", "forName", "LL") : 0xFFFFFFFFu;
+    uint32_t mid_getMeth = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/Class;", "getMethod", "LLL") : 0xFFFFFFFFu;
+    uint32_t mid_invoke  = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/reflect/Method;", "invoke", "LLL") : 0xFFFFFFFFu;
+    uint32_t mid_fValOf  = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/Float;", "valueOf", "LF") : 0xFFFFFFFFu;
+    uint32_t mid_iValOf  = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/Integer;", "valueOf", "LI") : 0xFFFFFFFFu;
+    int can_hook_zm = (sid_zm_upd != 0xFFFFFFFFu && sid_zm_cls < 0x10000u && sid_apply < 0x10000u &&
+                       tid_obj < 0x10000u && tid_cls_arr < 0x10000u && tid_obj_arr < 0x10000u &&
+                       mid_forName < 0x10000u && mid_getMeth < 0x10000u && mid_invoke < 0x10000u &&
+                       mid_fValOf < 0x10000u && mid_iValOf < 0x10000u);
+
     uint32_t mid_sharp   = dex_find_meth_id(dex, dlen, &dv, "Lcom/android/camera2/compat/MiCameraCompatBaseImpl;", "applySharpness");
     uint32_t mid_uwldc   = dex_find_meth_id(dex, dlen, &dv, "Lcom/android/camera2/compat/MiCameraCompatBaseImpl;", "applyUltraWideLDC");
 
@@ -1354,6 +1422,9 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors) {
         uint32_t csidx = rd32(dex + dv.type_off + (size_t)cidx * 4);
         int is_cam2mod = dex_str_eq(dex, dlen, &dv, csidx, "Lcom/android/camera/module/Camera2Module;");
         int is_basemod = dex_str_eq(dex, dlen, &dv, csidx, "Lcom/android/camera/module/BaseModule;");
+        int is_zrtview = dex_str_eq(dex, dlen, &dv, csidx, "Lcom/android/camera/ui/zoom/ZoomRatioToggleView;");
+        int is_dualadj = dex_str_eq(dex, dlen, &dv, csidx, "Lcom/android/camera/fragment/dual/FragmentDualCameraAdjust;");
+        int is_garnet  = dex_is_xor_device_cls(dex, dlen, &dv, csidx, "com.mi.device.Garnet");
 
         size_t p = cdata;
         uint32_t dm = 0, vm = 0;
@@ -1365,13 +1436,16 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors) {
                 read_uleb128(dex, dlen, &p);
                 uint32_t coff = read_uleb128(dex, dlen, &p);
                 if (!coff || (size_t)coff + 16 > dlen) continue;
+                uint16_t regs  = rd16(dex + coff + 0);
+                uint16_t ins   = rd16(dex + coff + 2);
+                uint16_t outs  = rd16(dex + coff + 4);
                 uint16_t tries = rd16(dex + coff + 6);
                 size_t clen = (size_t)rd32(dex + coff + 12) * 2;
                 if ((size_t)coff + 16 + clen > dlen) continue;
                 uint8_t *code = dex + coff + 16;
 
                 /* 1. getSATCameraId(): roleId 60 (0x3c) -> 62 (0x3e) */
-                if (sid_getsat != 0xFFFFFFFFu && clen <= 160 && dex_code_has_str(code, clen, sid_getsat, 0)) {
+                if (sid_getsat != 0xFFFFFFFFu && clen <= 256 && dex_code_has_str(code, clen, sid_getsat, 0)) {
                     for (size_t j = 0; j + 10 <= clen; j += 2) {
                         if (code[j] == 0x13 && code[j + 2] == 0x3c && code[j + 3] == 0x00 &&
                             code[j + 4] == 0x6e && code[j + 5] == 0x30) {
@@ -1381,7 +1455,7 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors) {
                     }
                 }
                 /* 2. hasSATCamera(): roleId 60 (0x3c) -> 62 (0x3e) */
-                if (sid_hassat != 0xFFFFFFFFu && clen <= 160 && dex_code_has_str(code, clen, sid_hassat, 0)) {
+                if (sid_hassat != 0xFFFFFFFFu && clen <= 256 && dex_code_has_str(code, clen, sid_hassat, 0)) {
                     for (size_t j = 0; j + 10 <= clen; j += 2) {
                         if (code[j] == 0x13 && code[j + 2] == 0x3c && code[j + 3] == 0x00 &&
                             code[j + 4] == 0x6e && code[j + 5] == 0x20) {
@@ -1510,6 +1584,121 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors) {
                         code[clen - 10] = 0xda; code[clen - 9]  = r;  code[clen - 8]  = r;    code[clen - 7]  = 0x04;
                         code[clen - 6]  = 0xdb; code[clen - 5]  = r;  code[clen - 4]  = r;    code[clen - 3]  = 0x03;
                         edits++;
+                    }
+                }
+                /* 13. Universal ZoomManager (FI)Z smoother trampoline (replaces 90B Log.d block) */
+                if (can_hook_zm && tries == 0 && ins == 3 && outs >= 3 && regs >= 6 && regs <= 255 &&
+                    clen >= 200 && dex_meth_shorty_eq(dex, dlen, &dv, midx, "ZFI") &&
+                    dex_code_has_str(code, clen, sid_zm_upd, 0) &&
+                    code[0] == 0x08 && code[1] == 0x00 && code[2] == (uint8_t)(regs - 3) && code[3] == 0x00 &&
+                    code[4] == 0x02 && code[5] == 0x01 && code[6] == (uint8_t)(regs - 1) && code[7] == 0x00) {
+                    uint8_t p1_reg = (uint8_t)(regs - 2);
+                    for (size_t j = 20; j + 90 <= clen && j <= 140; j += 2) {
+                        if (code[j] == 0x22 && code[j + 4] == 0x1a && code[j + 8] == 0x70 && code[j + 9] == 0x20 &&
+                            code[j + 24] == 0x1a && code[j + 80] == 0x1a &&
+                            rd16(code + j + 82) == (uint16_t)sid_zm_cls &&
+                            code[j + 84] == 0x71 && code[j + 85] == 0x30) {
+                            uint8_t vA = code[j + 1], vB = code[j + 5], vC = code[j + 25], vD = code[j + 81];
+                            if (vA >= 2 && vA < 16 && vB >= 2 && vB < 16 && vC >= 2 && vC < 16 && vD >= 2 && vD < 16 &&
+                                vA != vB && vA != vC && vA != vD && vB != vC && vB != vD && vC != vD) {
+                                uint8_t tr[78] = {
+                                    0x1a, vD, (uint8_t)sid_zm_cls, (uint8_t)(sid_zm_cls >> 8),
+                                    0x71, 0x10, (uint8_t)mid_forName, (uint8_t)(mid_forName >> 8), vD, 0x00,
+                                    0x0c, vA,
+                                    0x1a, vB, (uint8_t)sid_apply, (uint8_t)(sid_apply >> 8),
+                                    0x1c, vC, (uint8_t)tid_obj, (uint8_t)(tid_obj >> 8),
+                                    0x24, 0x30, (uint8_t)tid_cls_arr, (uint8_t)(tid_cls_arr >> 8),
+                                    (uint8_t)(vC | (vC << 4)), vC,
+                                    0x0c, vC,
+                                    0x6e, 0x30, (uint8_t)mid_getMeth, (uint8_t)(mid_getMeth >> 8),
+                                    (uint8_t)(vA | (vB << 4)), vC,
+                                    0x0c, vA,
+                                    0x77, 0x01, (uint8_t)mid_fValOf, (uint8_t)(mid_fValOf >> 8), p1_reg, 0x00,
+                                    0x0c, vB,
+                                    0x71, 0x10, (uint8_t)mid_iValOf, (uint8_t)(mid_iValOf >> 8), 0x01, 0x00,
+                                    0x0c, vC,
+                                    0x24, 0x30, (uint8_t)tid_obj_arr, (uint8_t)(tid_obj_arr >> 8),
+                                    (uint8_t)(0x00u | (vB << 4)), vC,
+                                    0x0c, vB,
+                                    0x12, vC,
+                                    0x6e, 0x30, (uint8_t)mid_invoke, (uint8_t)(mid_invoke >> 8),
+                                    (uint8_t)(vA | (vC << 4)), vB,
+                                    0x0c, vA,
+                                    0x38, vA, 0x04, 0x00,
+                                    0x12, (uint8_t)(0x10u | vA),
+                                    0x0f, vA
+                                };
+                                memcpy(code + j, tr, sizeof(tr));
+                                memset(code + j + sizeof(tr), 0, 90 - sizeof(tr));
+                                edits++;
+                                if (out_smoother_hooked) *out_smoother_hooked = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+                /* 14. Universal ZoomRatioToggleView AnimatorSet.setDuration 400L -> 0L */
+                if (is_zrtview && clen >= 16) {
+                    for (size_t j = 0; j + 12 <= clen; j += 2) {
+                        if (code[j] == 0x16 && code[j + 2] == 0x90 && code[j + 3] == 0x01 &&
+                            code[j + 4] == 0x6e && code[j + 5] == 0x30 &&
+                            code[j + 10] == 0x0e && code[j + 11] == 0x00) {
+                            code[j + 2] = 0x00; code[j + 3] = 0x00;
+                            edits++; break;
+                        }
+                    }
+                }
+                /* 15. Universal com.mi.device.Garnet 5 zoom buttons [0.6x, 1x, 3x, 5x, 10x] */
+                if (is_garnet && tries == 0 && regs >= 6 && clen == 116 &&
+                    code[0] == 0x22 && code[1] == 0x05 && code[4] == 0x70 && code[5] == 0x10 &&
+                    code[10] == 0x14 && code[11] == 0x00 &&
+                    code[12] == 0x9a && code[13] == 0x99 && code[14] == 0x19 && code[15] == 0x3f &&
+                    code[16] == 0x71 && code[17] == 0x10 &&
+                    code[60] == 0x24 && code[61] == 0x40 &&
+                    code[68] == 0x13 && code[69] == 0x04 && code[70] == 0xa3 && code[71] == 0x00 &&
+                    code[72] == 0x6e && code[73] == 0x30) {
+                    uint16_t tid_sp = rd16(code + 2), mid_spi = rd16(code + 6);
+                    uint16_t mid_fv = rd16(code + 18), tid_fa = rd16(code + 62), mid_spp = rd16(code + 74);
+                    uint8_t btns[104] = {
+                        0x22, 0x05, (uint8_t)tid_sp,  (uint8_t)(tid_sp >> 8),
+                        0x70, 0x10, (uint8_t)mid_spi, (uint8_t)(mid_spi >> 8), 0x05, 0x00,
+                        0x14, 0x00, 0x9a, 0x99, 0x19, 0x3f,
+                        0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x00, 0x00, 0x0c, 0x00,
+                        0x15, 0x01, 0x80, 0x3f,
+                        0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x01, 0x00, 0x0c, 0x01,
+                        0x15, 0x02, 0x40, 0x40,
+                        0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x02, 0x00, 0x0c, 0x02,
+                        0x15, 0x03, 0xa0, 0x40,
+                        0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x03, 0x00, 0x0c, 0x03,
+                        0x15, 0x04, 0x20, 0x41,
+                        0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x04, 0x00, 0x0c, 0x04,
+                        0x24, 0x54, (uint8_t)tid_fa,  (uint8_t)(tid_fa >> 8), 0x10, 0x32, 0x0c, 0x00,
+                        0x13, 0x01, 0xa3, 0x00,
+                        0x6e, 0x30, (uint8_t)mid_spp, (uint8_t)(mid_spp >> 8), 0x15, 0x00,
+                        0x13, 0x01, 0xa2, 0x00,
+                        0x6e, 0x30, (uint8_t)mid_spp, (uint8_t)(mid_spp >> 8), 0x15, 0x00,
+                        0x11, 0x05, 0x00, 0x00
+                    };
+                    memcpy(code, btns, sizeof(btns));
+                    memset(code + sizeof(btns), 0, clen - sizeof(btns));
+                    edits++;
+                }
+                /* 16. Universal FragmentDualCameraAdjust.provideAnimateElement (100ms/150ms -> 500ms) */
+                if (is_dualadj && (size_t)dv.meth_off + (size_t)midx * 8 + 8 <= dlen) {
+                    uint32_t mnidx = rd32(dex + dv.meth_off + (size_t)midx * 8 + 4);
+                    if (dex_str_eq(dex, dlen, &dv, mnidx, "provideAnimateElement")) {
+                        size_t j = 0;
+                        while (j < clen) {
+                            size_t st = dex_insn_step(code, clen, j);
+                            if (st == 0 || j + st > clen) break;
+                            if (code[j] == 0x16 && st == 4 &&
+                                ((code[j + 2] == 0x64 && code[j + 3] == 0x00) ||
+                                 (code[j + 2] == 0x96 && code[j + 3] == 0x00))) {
+                                code[j + 2] = 0xf4; code[j + 3] = 0x01;
+                                edits++;
+                            }
+                            j += st;
+                        }
                     }
                 }
             }
@@ -1779,15 +1968,15 @@ static int cmd_patch_apk(const char *src, const char *dst) {
         }
     }
 
-    /* Tier 2 fallback: ProGuard-independent dynamic string/API-anchored patch (HyperOS 4 & native MiuiCam) */
+    /* Tier 2 fallback: ProGuard-independent dynamic string/API-anchored patch (HyperOS 4 & Universal Leica) */
     if (total_edits < 20 || meth_edits < 2) {
         free_buf(buf, sz + 4096);
         buf = read_file_all(src, &sz);
         if (!buf) { xputs(2, "ERR: cannot re-read APK\n"); return 1; }
-        int dyn_edits = 0, sat_anchors = 0, dyn_dex = 0;
+        int dyn_edits = 0, sat_anchors = 0, dyn_dex = 0, dyn_smoother = 0;
         for (size_t pos = cd_off; zip_next_cd_entry(buf, sz, cd_end, pos, &ze); pos = ze.next_pos) {
             if (!ze.is_stored_dex) continue;
-            int e = apply_dex_dynamic(buf + ze.doff, ze.csz, &sat_anchors);
+            int e = apply_dex_dynamic(buf + ze.doff, ze.csz, &sat_anchors, &dyn_smoother);
             if (e > 0) {
                 dex_finalize_crc(buf, &ze);
                 dyn_edits += e;
@@ -1800,6 +1989,18 @@ static int cmd_patch_apk(const char *src, const char *dst) {
             xputs(1, " dynamic edits, "); xput_u32(1, (uint32_t)sat_anchors);
             xputs(1, " SAT anchors; keeping stock APK)\n");
             return 3;
+        }
+        if (dyn_smoother && !has_smoother_dex && max_dex_num < 99) {
+            char dname[16];
+            int rc = zip_write_with_stored_dex(dst, buf, sz, eocd, cd_off, cd_sz, max_dex_num + 1,
+                                               ZOOM_SMOOTHER_DEX, (uint32_t)sizeof(ZOOM_SMOOTHER_DEX), dname);
+            free_buf(buf, sz + 4096);
+            if (rc == -2) { xputs(2, "ERR: OOM injecting smoother DEX\n"); return 1; }
+            if (rc != 0)  { xputs(2, "ERR: failed to write patched APK\n"); return 1; }
+            xputs(1, "[OK] patched APK (universal dynamic): "); xput_u32(1, (uint32_t)dyn_edits);
+            xputs(1, " edits across "); xput_u32(1, (uint32_t)dyn_dex);
+            xputs(1, " dex files + injected "); xputs(1, dname); xputs(1, " (ZoomManager smoother)\n");
+            return 0;
         }
         int rc = write_file_all(dst, buf, sz);
         free_buf(buf, sz + 4096);

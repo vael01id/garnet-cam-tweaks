@@ -4,14 +4,17 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.view.animation.LinearInterpolator;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 
 /**
  * Klee-style per-frame exponential log-zoom smoother injected directly into
  * com.android.camera (no LSPosed/Vector required).
  *
- * Hooked from Lt5/f;.a0(FI)Z via a zero-resize trampoline using existing
- * DEX string/method IDs ("ZoomManager" / "apply").
+ * Hooked from ZoomManager's (FI)Z setter (e.g. Lt5/f;.a0, LW5/j;.l0, LM5/g;.c0)
+ * via a zero-resize trampoline using existing DEX string/method IDs
+ * ("ZoomManager" / "apply"). Fully ProGuard-independent.
  */
 public final class ZoomManager {
     private static final String TAG = "GarnetZoomSmoother";
@@ -39,6 +42,7 @@ public final class ZoomManager {
     private static Class<?> cachedClass = null;
     private static Method cachedSetZoom = null;
     private static Method cachedGetZoom = null;
+    private static Field cachedZoomField = null;
 
     private ZoomManager() {}
 
@@ -119,17 +123,84 @@ public final class ZoomManager {
 
     private static boolean ensureMethods(Object zm) {
         Class<?> cls = zm.getClass();
-        if (cls == cachedClass && cachedSetZoom != null && cachedGetZoom != null) {
+        if (cls == cachedClass && cachedSetZoom != null && (cachedGetZoom != null || cachedZoomField != null)) {
             return true;
         }
         try {
-            Method setM = cls.getMethod("a0", float.class, int.class);
-            Method getM = cls.getMethod("h0");
+            // 1. Dynamically locate the (float, int) -> boolean zoom setter (ProGuard-independent)
+            Method setM = null;
+            int setCount = 0;
+            for (Method m : cls.getMethods()) {
+                if (m.getReturnType() == boolean.class) {
+                    Class<?>[] p = m.getParameterTypes();
+                    if (p.length == 2 && p[0] == float.class && p[1] == int.class) {
+                        setM = m;
+                        setCount++;
+                    }
+                }
+            }
+            if (setCount != 1) {
+                // Disambiguate using caller frame if multiple (float, int) -> boolean methods exist
+                String clsName = cls.getName();
+                for (StackTraceElement ste : Thread.currentThread().getStackTrace()) {
+                    if (clsName.equals(ste.getClassName())) {
+                        try {
+                            Method cand = cls.getDeclaredMethod(ste.getMethodName(), float.class, int.class);
+                            if (cand.getReturnType() == boolean.class) {
+                                setM = cand;
+                                break;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+            if (setM == null) {
+                Log.e(TAG, "zoom setter (float,int)->boolean not found on " + cls.getName());
+                return false;
+            }
             setM.setAccessible(true);
-            getM.setAccessible(true);
+
+            // 2. Dynamically locate current zoom ratio getter / float field
+            Method getM = null;
+            Field zoomF = null;
+            try {
+                Method h0 = cls.getMethod("h0");
+                if (h0.getReturnType() == float.class) {
+                    getM = h0;
+                }
+            } catch (Throwable ignored) {
+            }
+            if (getM == null) {
+                try {
+                    Field jf = cls.getDeclaredField("j");
+                    if (jf.getType() == float.class) {
+                        jf.setAccessible(true);
+                        zoomF = jf;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (getM == null && zoomF == null) {
+                for (Method m : cls.getMethods()) {
+                    if (m.getReturnType() == float.class && m.getParameterTypes().length == 0
+                            && Modifier.isFinal(m.getModifiers())) {
+                        getM = m;
+                        break;
+                    }
+                }
+            }
+            if (getM == null && zoomF == null) {
+                Log.e(TAG, "zoom getter ()->float not found on " + cls.getName());
+                return false;
+            }
+            if (getM != null) {
+                getM.setAccessible(true);
+            }
             cachedClass = cls;
             cachedSetZoom = setM;
             cachedGetZoom = getM;
+            cachedZoomField = zoomF;
             return true;
         } catch (Throwable t) {
             Log.e(TAG, "method lookup failed for " + cls.getName(), t);
@@ -139,8 +210,14 @@ public final class ZoomManager {
 
     private static float readCurrentZoom(Object zm) {
         try {
-            Object val = cachedGetZoom.invoke(zm);
-            return (val instanceof Float) ? ((Float) val).floatValue() : 0.0f;
+            if (cachedGetZoom != null) {
+                Object val = cachedGetZoom.invoke(zm);
+                return (val instanceof Float) ? ((Float) val).floatValue() : 0.0f;
+            }
+            if (cachedZoomField != null) {
+                return cachedZoomField.getFloat(zm);
+            }
+            return 0.0f;
         } catch (Throwable t) {
             return 0.0f;
         }
