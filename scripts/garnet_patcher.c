@@ -812,82 +812,74 @@ static int patch_hal_camera_qcom(uint8_t *buf, size_t sz) {
             edits++;
         }
     }
-    /* Titan640 (SM7435 / garnet) IPETF121Titan640::PackIQRegisterSetting GCam-style multi-scale Luma temporal NR:
-     * Pass 0 (Full): 25% (>>2) Luma temporal blend (crisp micro-detail, calmer fine grain, 0 smear)
-     * Pass 1 (DS4):  50% (>>1) Luma temporal blend (clean mid-frequencies)
-     * Pass 2/3 (DS16/DS64): 100% stock temporal NR (silky flat surfaces & shadows); Chroma 100% on all passes. */
+    /* Titan640 (SM7435 / garnet) IPETF121Titan640::PackIQRegisterSetting multi-scale Luma temporal NR:
+     * Pass 0 (Full): 87.5% (v - (v>>3)) Luma temporal blend (crushes indoor & shadow noise cleanly)
+     * Pass 1/2/3 (DS4/DS16/DS64): 100% stock temporal NR; Chroma 100%. */
     size_t t640_pos = 0;
     if (find_unique(buf, sz, TF121_HOOK_CTX, sizeof(TF121_HOOK_CTX), &t640_pos) == 1 &&
         (t640_pos & 3) == 0 && is_in_rx_seg(buf, sz, t640_pos, sizeof(TF121_HOOK_CTX))) {
         uint64_t hook_pc = t640_pos + 20, cave = 0;
-        if (alloc_rx_cave_for(buf, sz, hook_pc, 16, 0x80, &cave) == 0) {
-            static const uint32_t tf121_cave[27] = {
-                0xb4000357u, /* cbz  x23, done               */
-                0xaa1703e8u, /* mov  x8, x23                 */
-                0x52800049u, /* mov  w9, #2 (Full=>>2,DS4=>>1)*/
-                0x3945210du, /* ldrb w13, [x8, #0x148]       */
-                0x1ac925adu, /* lsr  w13, w13, w9            */
-                0x3905210du, /* strb w13, [x8, #0x148]       */
-                0x3945250du, /* ldrb w13, [x8, #0x149]       */
-                0x1ac925adu, /* lsr  w13, w13, w9            */
-                0x3905250du, /* strb w13, [x8, #0x149]       */
-                0x3945d10du, /* ldrb w13, [x8, #0x174]       */
-                0x1ac925adu, /* lsr  w13, w13, w9            */
-                0x3905d10du, /* strb w13, [x8, #0x174]       */
-                0x9105410au, /* add  x10, x8, #0x150         */
-                0x5280012bu, /* mov  w11, #9                 */
-                0xb940014du, /* ldr  w13, [x10]              */
-                0x12009daeu, /* and  w14, w13, #0x00ff00ff   */
-                0x1ac925ceu, /* lsr  w14, w14, w9            */
-                0x120099ceu, /* and  w14, w14, #0x007f007f   */
-                0x12089dadu, /* and  w13, w13, #0xff00ff00   */
-                0x2a0e01adu, /* orr  w13, w13, w14           */
-                0xb800454du, /* str  w13, [x10], #4          */
-                0x7100056bu, /* subs w11, w11, #1            */
-                0x54ffff01u, /* b.ne inner                   */
-                0x9105e108u, /* add  x8, x8, #0x178          */
-                0x71000529u, /* subs w9, w9, #1              */
-                0x54fffd41u, /* b.ne outer                   */
-                0x2a1f03f4u  /* mov  w20, wzr (orig)         */
+        if (alloc_rx_cave_for(buf, sz, hook_pc, 16, 0x60, &cave) == 0) {
+            static const uint32_t tf121_cave[21] = {
+                0xb4000297u, /* cbz  x23, done                  */
+                0x394522edu, /* ldrb w13, [x23, #0x148]         */
+                0x4b4d0dadu, /* sub  w13, w13, w13, lsr #3      */
+                0x390522edu, /* strb w13, [x23, #0x148]         */
+                0x394526edu, /* ldrb w13, [x23, #0x149]         */
+                0x4b4d0dadu, /* sub  w13, w13, w13, lsr #3      */
+                0x390526edu, /* strb w13, [x23, #0x149]         */
+                0x3945d2edu, /* ldrb w13, [x23, #0x174]         */
+                0x4b4d0dadu, /* sub  w13, w13, w13, lsr #3      */
+                0x3905d2edu, /* strb w13, [x23, #0x174]         */
+                0x910542eau, /* add  x10, x23, #0x150           */
+                0x5280012bu, /* mov  w11, #9                    */
+                0xb940014du, /* ldr  w13, [x10]                 */
+                0x12009daeu, /* and  w14, w13, #0x00ff00ff      */
+                0x53037dceu, /* lsr  w14, w14, #3               */
+                0x120091ceu, /* and  w14, w14, #0x001f001f      */
+                0x4b0e01adu, /* sub  w13, w13, w14 (87.5% Luma) */
+                0xb800454du, /* str  w13, [x10], #4             */
+                0x7100056bu, /* subs w11, w11, #1               */
+                0x54ffff21u, /* b.ne loop                       */
+                0x2a1f03f4u  /* mov  w20, wzr (orig)            */
             };
-            for (int i = 0; i < 27; i++) wr32(buf + cave + (uint64_t)i * 4, tf121_cave[i]);
-            wr32(buf + cave + 108, arm64_b(cave + 108, hook_pc + 4, 0));
+            for (int i = 0; i < 21; i++) wr32(buf + cave + (uint64_t)i * 4, tf121_cave[i]);
+            wr32(buf + cave + 84, arm64_b(cave + 84, hook_pc + 4, 0));
             wr32(buf + hook_pc, arm64_b(hook_pc, cave, 0));
             edits++;
         }
     }
-    /* Titan640 (SM7435 / garnet) IPEANR121Titan640::PackIQRegisterSetting frequency-selective spatial NR:
-     * Bypass Luma spatial NR ONLY on Pass 0 (Full) & Pass 1 (DS4) so fine/mid detail has 0 watercolor;
-     * leave Pass 2 (DS16) & Pass 3 (DS64) active to remove coarse shadow/wall blotches like GCam. */
+    /* Keep OIS in active mode 0 above ZoomThreshold in both OIS_MANAGER & APOIS */
+    size_t ois_pos = 0;
+    if (find_unique(buf, sz, OIS_MGR_ZOOM_CTX, sizeof(OIS_MGR_ZOOM_CTX), &ois_pos) == 1 &&
+        (ois_pos & 3) == 0 && is_in_rx_seg(buf, sz, ois_pos, sizeof(OIS_MGR_ZOOM_CTX))) {
+        memcpy(buf + ois_pos + 12, OIS_MODE0_REP, sizeof(OIS_MODE0_REP));
+        edits++;
+    }
+    if (find_unique(buf, sz, APOIS_ZOOM_CTX, sizeof(APOIS_ZOOM_CTX), &ois_pos) == 1 &&
+        (ois_pos & 3) == 0 && is_in_rx_seg(buf, sz, ois_pos, sizeof(APOIS_ZOOM_CTX))) {
+        memcpy(buf + ois_pos + 12, OIS_MODE0_REP, sizeof(OIS_MODE0_REP));
+        edits++;
+    }
+    /* Titan640 (SM7435 / garnet) IPEANR121Titan640::PackIQRegisterSetting selective anti-watercolor NR:
+     * Bypass ONLY blurry CYLPF ([x8,#0x114] |= 0x2) on Pass 0 (Full) while keeping edge-preserving RNF ([x8,#0x4]),
+     * DCBlend2 ([x8,#0xb8]), DS4/DS16/DS64 passes, and Chroma 100% active for clean indoor walls + crisp detail. */
     size_t a640_pos = 0;
     if (find_unique(buf, sz, ANR121_HOOK_CTX, sizeof(ANR121_HOOK_CTX), &a640_pos) == 1 &&
         (a640_pos & 3) == 0 && is_in_rx_seg(buf, sz, a640_pos, sizeof(ANR121_HOOK_CTX))) {
         uint64_t hook_pc = a640_pos + 16, cave = 0;
-        if (alloc_rx_cave_for(buf, sz, hook_pc, 16, 0x60, &cave) == 0) {
-            static const uint32_t anr121_cave[20] = {
+        if (alloc_rx_cave_for(buf, sz, hook_pc, 16, 0x30, &cave) == 0) {
+            static const uint32_t anr121_cave[7] = {
                 0xf9401a68u, /* ldr  x8, [x19, #0x30]        */
-                0xb4000248u, /* cbz  x8, done                */
-                0x2a1903e9u, /* mov  w9, w25                 */
-                0x34000209u, /* cbz  w9, done                */
-                0x5280004au, /* mov  w10, #2 (Full & DS4)    */
-                0x7100093fu, /* cmp  w9, #2                  */
-                0x1a8a9129u, /* csel w9, w9, w10, ls         */
-                0xb941150au, /* ldr  w10, [x8, #0x114]       */
-                0x321f014au, /* orr  w10, w10, #0x2          */
+                0xb40000a8u, /* cbz  x8, done (+20)          */
+                0x34000099u, /* cbz  w25, done (+16)         */
+                0xb941150au, /* ldr  w10, [x8, #0x114] (Full)*/
+                0x321f014au, /* orr  w10, w10, #0x2 (CYLPF=0)*/
                 0xb901150au, /* str  w10, [x8, #0x114]       */
-                0xb940b90au, /* ldr  w10, [x8, #0xb8]        */
-                0x3200014au, /* orr  w10, w10, #0x1          */
-                0xb900b90au, /* str  w10, [x8, #0xb8]        */
-                0xb940050au, /* ldr  w10, [x8, #0x4]         */
-                0x3200014au, /* orr  w10, w10, #0x1          */
-                0xb900050au, /* str  w10, [x8, #0x4]         */
-                0x91147108u, /* add  x8, x8, #0x51c          */
-                0x71000529u, /* subs w9, w9, #1              */
-                0x54fffea1u, /* b.ne loop                    */
-                0x3940ab88u  /* ldrb w8, [x28, #0x2a]        */
+                0x3940ab88u  /* ldrb w8, [x28, #0x2a] (orig) */
             };
-            for (int i = 0; i < 20; i++) wr32(buf + cave + (uint64_t)i * 4, anr121_cave[i]);
-            wr32(buf + cave + 80, arm64_b(cave + 80, hook_pc + 4, 0));
+            for (int i = 0; i < 7; i++) wr32(buf + cave + (uint64_t)i * 4, anr121_cave[i]);
+            wr32(buf + cave + 28, arm64_b(cave + 28, hook_pc + 4, 0));
             wr32(buf + hook_pc, arm64_b(hook_pc, cave, 0));
             edits++;
         }
@@ -1079,17 +1071,17 @@ typedef struct {
 } TunedWbSpec;
 
 static const TunedWbSpec TUNED_WB_SPECS[] = {
-    /* OV64B40 Main Cam: clean neutral WB + ColorChecker24 0.86x CCM vibrance (1.29x -> ~1.06x flagship natural) */
-    { "wide",  4, 150, 1.25, 0.75, 0, 0.996, 0.990, {
-        +0.8898, +0.1001, +0.0101,
-        +0.0298, +0.9601, +0.0101,
-        +0.0298, +0.1001, +0.8701
+    /* OV64B40 Main Cam: neutral WB + vivid 1.05x Rec.709 flagship CCM (row sum 1.0000, zero washed-out pale tones) */
+    { "wide",  4, 150, 1.25, 0.75, 0, 0.996, 0.996, {
+        +1.0394, -0.0358, -0.0036,
+        -0.0106, +1.0142, -0.0036,
+        -0.0106, -0.0358, +1.0464
     }},
-    /* IMX355 UltraWide Global: conservative real-world WB + 0.86x CCM vibrance & R/G skin-hue alignment */
+    /* IMX355 UltraWide Global: matched WB + 1.04x Rec.709 vibrancy & R/G skin-hue alignment to Main Cam */
     { "ultra", 1, 200, 1.15, 0.80, 1, 1.015, 0.975, {
-        +0.9758, +0.0141, +0.0101,
-        +0.0040, +0.9859, +0.0101,
-        +0.0298, +0.1001, +0.8701
+        +1.0865, -0.0836, -0.0029,
+        -0.0245, +1.0274, -0.0029,
+        -0.0085, -0.0286, +1.0371
     }},
 };
 
@@ -1579,6 +1571,55 @@ static int apply_sat_uw_ldc_bypass(uint8_t *dex, size_t dlen) {
     return edits;
 }
 
+/* Keep OIS enabled across all SAT zoom ratios > 1.0x even when TeleOisSupported=0.
+ * ProGuard-independent: resolves "isOISSupportedAfterZoom: " and replaces
+ * const/high16 1.0f; cmpl-float v, zoom, 1.0f; if-lez v, +8 -> goto/16 +8. */
+static int apply_sat_ois_zoom_fix(uint8_t *dex, size_t dlen) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+    uint32_t sid_ois = dex_find_str_id(dex, dlen, &dv, "isOISSupportedAfterZoom: ");
+    if (sid_ois == 0xFFFFFFFFu) return 0;
+
+    int edits = 0;
+    for (uint32_t i = 0; i < dv.cls_sz; i++) {
+        size_t co = (size_t)dv.cls_off + (size_t)i * 32;
+        if (co + 32 > dlen) break;
+        uint32_t cdata = rd32(dex + co + 24);
+        if (!cdata) continue;
+        size_t p = cdata;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        for (int grp = 0; grp < 2; grp++) {
+            uint32_t cnt = (grp == 0) ? dm : vm;
+            for (uint32_t k = 0; k < cnt; k++) {
+                read_uleb128(dex, dlen, &p);
+                read_uleb128(dex, dlen, &p);
+                uint32_t coff = read_uleb128(dex, dlen, &p);
+                if (!coff || (size_t)coff + 16 > dlen) continue;
+                size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+                size_t spos = 0;
+                if (clen < 48 || (size_t)coff + 16 + clen > dlen) continue;
+                uint8_t *code = dex + coff + 16;
+                if (!dex_code_has_str(code, clen, sid_ois, &spos)) continue;
+                for (size_t j = spos; j + 12 <= clen; ) {
+                    if (code[j] == 0x15 && code[j + 2] == 0x80 && code[j + 3] == 0x3f &&
+                        code[j + 4] == 0x2d && code[j + 8] == 0x3d &&
+                        code[j + 10] == 0x08 && code[j + 11] == 0x00 &&
+                        code[j + 1] == code[j + 7] && code[j + 5] == code[j + 9]) {
+                        code[j + 8] = 0x29; /* if-lez -> goto/16 +8 (always C(true)) */
+                        edits++;
+                        break;
+                    }
+                    size_t step = dex_insn_step(code, clen, j);
+                    if (!step) break;
+                    j += step;
+                }
+            }
+        }
+    }
+    return edits;
+}
+
 /* ProGuard-independent dynamic DEX patcher (HyperOS 4, Universal Leica & native MiuiCam).
  * Preserves native AlgoUp / LocalParallel while fixing SAT roleId, VideoSAT/PhotoSAT,
  * ZoomManager smoother trampoline, ZoomRatioToggleView AnimatorSet, Garnet quick-zoom buttons,
@@ -1977,6 +2018,8 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
     edits += apply_pat_rules(dex, dlen, &DEX_PAT_RULES[DEX_DYNAMIC_COMMON_IDX], DEX_DYNAMIC_COMMON_CNT);
     /* 7. Unlock SAT UltraWide LDC (applySATUltraWideLDC B0 gate bypass) */
     edits += apply_sat_uw_ldc_bypass(dex, dlen);
+    /* 8. Keep Photo SAT OIS enabled above 1.0x zoom */
+    edits += apply_sat_ois_zoom_fix(dex, dlen);
     return edits;
 }
 
@@ -2154,7 +2197,8 @@ static int cmd_patch_apk(const char *src, const char *dst) {
         int pe = apply_pat_rules(dex, ze.csz, DEX_PAT_RULES, ARRAY_LEN(DEX_PAT_RULES));
         int me = apply_dex_meth_rules(dex, ze.csz);
         int se = apply_sat_uw_ldc_bypass(dex, ze.csz);
-        int e = pe + me + se;
+        int oe = apply_sat_ois_zoom_fix(dex, ze.csz);
+        int e = pe + me + se + oe;
         if (find_bytes(dex, ze.csz, RULE_BLOB + DEX_A0_TRAMPOLINE_OFF, 20, 0) != (size_t)-1) {
             smoother_hooked = 1;
         }

@@ -132,23 +132,33 @@ static const uint8_t RULE_BLOB[2163] = {
 
 /* ---- HAL pattern rules ---- */
 static const PatRule CAMQCOM_RULES[] = {
-    {   0,  28, 12,   28,   4}, /* 0xfda2d0: QSAT / multi-cam bypass */
-    {  64,  36, 12,  100,  12}, /* 0x665a88: ConstructDefaultRequestSettings NR_MODE -> FAST (1) */
+    {   0,  28, 12,   28,   4}, /* 0xfda2d0: QSAT / multi-cam bypass (keep STILL_CAPTURE NR_MODE=2 intact!) */
 };
 
+/* OIS zoom-optimization mode=4 -> keep OIS mode=0 active when zooming above ZoomThreshold */
+static const uint8_t OIS_MGR_ZOOM_CTX[20] = {
+    0x20,0x21,0x28,0x1e, 0xcd,0x0e,0x00,0x54, 0xb6,0x0e,0x00,0x35, 0x88,0x00,0x80,0x52,
+    0xe8,0x2b,0x00,0xb9
+};
+static const uint8_t APOIS_ZOOM_CTX[20] = {
+    0x20,0x21,0x28,0x1e, 0xad,0x07,0x00,0x54, 0x95,0x07,0x00,0x35, 0x88,0x00,0x80,0x52,
+    0x68,0x42,0x00,0xb9
+};
+static const uint8_t OIS_MODE0_REP[4] = { 0x08,0x00,0x80,0x52 }; /* mov w8, #0 */
+
 /* ConstructDefaultRequestSettings ANDROID_EDGE_MODE (0x66595c..0x66597f):
- * Photo/Preview/ZSL -> OFF (0, no oversharpening halo), Video (3/4) -> FAST (1, crisp after EIS). */
+ * Route all templates (Preview/Still/ZSL/Video) to EDGE_MODE=FAST(1) for crisp ASF33 texture without HQ(2) halos. */
 static const uint8_t CAMQCOM_EDGE_CTX[36] = {
     0xe9,0xe7,0x05,0xb9, 0x09,0x65,0x47,0xb9, 0xff,0xfb,0x05,0xb9, 0x29,0x06,0x00,0x34,
     0xbf,0x16,0x00,0x71, 0x80,0x02,0x00,0x54, 0xbf,0x0a,0x00,0x71, 0x61,0x04,0x00,0x54,
     0xea,0x03,0x1f,0xaa
 };
 static const uint8_t CAMQCOM_EDGE_REP[20] = {
-    0xbf,0x0e,0x00,0x71, /* cmp w21, #3 (VIDEO_RECORD)   */
-    0xa0,0x04,0x00,0x54, /* b.eq +0x94  (EDGE_MODE=FAST) */
-    0xbf,0x12,0x00,0x71, /* cmp w21, #4 (VIDEO_SNAPSHOT) */
-    0xa1,0x05,0x00,0x54, /* b.ne +0xb4  (EDGE_MODE=OFF)  */
-    0x22,0x00,0x00,0x14  /* b    +0x88  (EDGE_MODE=FAST) */
+    0x26,0x00,0x00,0x14, /* b +0x98 (0x665a04 -> EDGE_MODE=FAST) */
+    0x1f,0x20,0x03,0xd5, /* nop */
+    0x1f,0x20,0x03,0xd5, /* nop */
+    0x1f,0x20,0x03,0xd5, /* nop */
+    0x1f,0x20,0x03,0xd5  /* nop */
 };
 
 /* Titan480/570 TF20/TF201: zero Luma temporal blend (a2MaxY/a2MinY/constBlendY=0), keep Chroma active */
@@ -274,9 +284,9 @@ static const char CAMX_KEYS_FLAT[] =
     "enableExposureTimeMatch=TRUE\0"
     "multiCameraSWFrameSyncType=SOFSync\0"
     "isNCSFlushFenceJobEnabled=TRUE\0"
-    "enableMCTF=FALSE\0"
-    "enableIPEAutoNoiseReduction=FALSE\0"
-    "disableTFRefinement=TRUE\0"
+    "enableMCTF=TRUE\0"
+    "enableIPEAutoNoiseReduction=TRUE\0"
+    "disableTFRefinement=FALSE\0"
     "enableLDC=TRUE\0";
 #define NCAMX_KEYS 15
 

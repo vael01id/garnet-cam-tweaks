@@ -122,6 +122,7 @@ DEX_PATCHES = {
         ("Lw5/e;->B3 (isZoomRatioSupported = true)", 0x88CF00, "120038053d00", "12100f000000"),
         ("Lw5/e;->V (default Photo sharpness 1 -> 0 anti-oversharpen; Video unforced)", 0x88FC98, "12107110c2d00000", "12000f0000000000"),
         ("Lw5/E;->H0 (bypass B0 check so applyUltraWideLDC sends level=1)", 0x868CAE, "38020b00", "00000000"),
+        ("Lr3/d;->s0 (keep Photo SAT OIS enabled > 1.0x zoom)", 0x83EC34, "3d000800", "29000800"),
         ("applySATUltraWideLDC (bypass B0 check for SAT UW LDC)", 0x876A4C, "38050900", "00000000"),
         ("BaseModule;->updateUltraWideLDC (bypass B0 check for SAT UW LDC)", 0x514994, "38002e00", "00000000"),
         ("video/z;->k (H.264 cooler bitrate boost: 20M->40M, 50M->60M)", 0x568B8E, H264_EXP, H264_NEW),

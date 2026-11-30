@@ -1,6 +1,6 @@
 id=garnet_oos16_uw_fix
 name=Garnet Native Lens Switch & Camera Fix
-version=v1.7.0
-versionCode=170
+version=v1.7.1
+versionCode=171
 author=Vael
-description=Universal zero-overlay anti-bootloop camera & lens switch fix for garnet (OOS16, HyperOS 1/2/3/4 CN/Global/ID/EU, Lunaris & AOSP; Magisk/KSU/APatch): post-boot bind-mounts only, built-in ZoomManager smoother with 1:1 pinch-to-zoom & pre-warm Wide->UW handoff, [0.6x, 1x, 3x, 5x, 10x] buttons, universal ARM64 chi_override & ProGuard-independent MiuiCamera patcher, full 0.6x SAT-LDC unlock, GCam-style multi-scale Titan640 TF121+ANR121 Luma NR (Chroma 100% active), template-aware Video sharpness, OV64B40/IMX355 cc13_ope CCM + neutral WB calibration, and thermally balanced video bitrates.
+description=Universal zero-overlay anti-bootloop camera & lens switch fix for garnet (OOS16, HyperOS 1/2/3/4 CN/Global/ID/EU, Lunaris & AOSP; Magisk/KSU/APatch): post-boot bind-mounts only, Photo SAT OIS active >1.0x zoom (APK + OIS_MGR/APOIS), built-in ZoomManager smoother with 1:1 pinch-to-zoom & pre-warm Wide->UW handoff, [0.6x, 1x, 3x, 5x, 10x] buttons, universal chi_override & ProGuard-independent MiuiCamera patcher, full 0.6x SAT-LDC unlock, balanced Titan640 TF121(87.5%)+ANR121(Full CYLPF-only bypass, RNF/DS4+ active), EDGE_MODE=FAST(1), OV64B40 1.05x / IMX355 1.04x Rec.709 CCM + neutral WB, and tuned video bitrates.
