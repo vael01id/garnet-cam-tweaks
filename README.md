@@ -1,29 +1,36 @@
-# Garnet Lens Switch Module
+# Garnet Cam Tweaks
 
-Universal, **anti-bootloop** Magisk / KernelSU / APatch module for **Poco X6 5G / Redmi Note 13 Pro 5G (`garnet`)** that fixes native lens switching, smooth zoom, and camera image quality.
+Universal, **anti-bootloop** Magisk / KernelSU / APatch camera module for **Poco X6 5G / Redmi Note 13 Pro 5G (`garnet`)**.
 
 ## Compatibility
 - **Device:** `garnet` (Poco X6 5G / Redmi Note 13 Pro 5G)
-- **ROM:** OxygenOS 16 / ColorOS Ports, HyperOS 1–4 (CN/Global/ID/EU), and AOSP / Lunaris
-- **Camera App:** MIUI / Leica Camera (`com.android.camera`) — *falls back to HAL-only mode if APK is unsupported*
-- **Root:** Magisk / KernelSU / APatch *(no LSPosed / Vector required)*
+- **ROM:** OxygenOS 16 / ColorOS ports, HyperOS 1–4 (CN/Global/ID/EU), and AOSP / Lunaris
+- **Camera App:** MIUI / Leica Camera (`com.android.camera`) — *falls back to HAL-only mode if unsupported*
+- **Root:** Magisk / KernelSU / APatch *(no LSPosed required)*
 
-## Key Features (`v1.8.1`)
-- **Zero-overlay anti-bootloop:** patches and bind-mounts post-boot only (no `/system` or `/vendor` overlay, auto-re-patches after ROM/APK updates).
-- **Photo SAT Zoom OIS Fix (`> 1.0x`):** keeps Main Cam OIS optically active across zoomed Photo SAT shots (patches `isOISSupportedAfterZoom` zoom gate in APK + `OIS_MGR`/`APOIS` zoom-mode in `camera.qcom.so`).
-- **Native lens switching & zoom buttons:** Photo & Video SAT `0.6x ↔ 1x ↔ 10x` with `[0.6x, 1x, 3x, 5x, 10x]` quick buttons, UltraWide, Macro, 64MP, and Pro mode.
-- **Built-in smooth zoom (`ZoomManager`):** per-VSync smoother injected directly into the APK with Wide→UW pre-warm hold, UW→Wide switch-zone damping, and instant 1:1 pinch-to-zoom pass-through (universal on OOS16, HyperOS 4, and Universal Leica).
-- **Pro Mode 10-bit RAW Photo (`item 237`) & OOS16 Pro/Flash JPG Fix:** unlocks `pref_camera_raw_key` in Pro Photo across OOS16, HyperOS 4, and Universal Leica (`RAW16`/`RAW10`, `whiteLevel=1023`), and fixes black output on OOS16 non-ZSL captures (Pro JPG, Flash ON, Torch) caused by `TEMPLATE_STILL_CAPTURE` TFE0 ROI/AEC errors.
-- **8-bit Rec.709 Video Log (`Pro Video`, all resolutions & FPS):** unlocks Video Log across `720p` / `1080p 30/60fps` / `4K 30fps` and all lenses, injecting a uniform 64-point Rec.709-gamut logarithmic `TonemapCurve` (`0.130..0.890`, `k=70`) in HAL `IPEGamma161` + low Log saturation + `EDGE_MODE=OFF` (safe 8-bit `Main` profile for `SM7435` VPU, cleanly gradeable in DaVinci Resolve).
-- **Balanced Titan640 NR (`TF121` + `ANR121`):** `TF121` Full-res at `87.5%` (`v - v>>3`) and `ANR121` Full-res `CYLPF`-only bypass (`[x8,#0x114] |= 0x2`) while keeping edge-preserving `Process_RNF`, `DCBlend2`, `DS4`/`DS16`/`DS64`, and Chroma NR `100%` active—clean indoor walls & shadows with crisp texture and zero watercolor smear.
-- **Natural calibrated colors & full `0.6x` LDC:** restores rich `1.05x` (`OV64B40` Main, `WB 0.996/0.996`) & matched `1.04x` (`IMX355` UltraWide, `WB 1.015/0.975`) Rec.709 `cc13_ope` 3×3 CCM matrices, and unlocks `applySATUltraWideLDC` (`0x81170002`) across all supported APKs.
-- **Crisp halo-free detail & Log-ready video bitrates:** `ANDROID_EDGE_MODE = FAST (1)` across all templates (`ASF33` micro-contrast active without `HIGH_QUALITY` halos), `1080p60` on Wide / VideoSAT (safe `30fps + EIS` on UW/Front/Macro), and sweet-spot bitrates (`4K`: HEVC `63M` / H.264 `78M`; `1080p`: HEVC `33M` / H.264 `42M`; `720p`: HEVC `19M` / H.264 `25M`; `<8M` / `>=60M` preserved).
+## Features
+- **Anti-Bootloop Design:** Zero `/system` or `/vendor` overlay; patches and bind-mounts post-boot only, and auto-re-patches after ROM/APK updates.
+- **Native Lens Switching:** Smooth `0.6x ↔ 1x ↔ 10x` switching across Photo, Video, UltraWide, Macro, 64MP, and Pro modes with `[0.6x, 1x, 3x, 5x, 10x]` quick zoom buttons.
+- **Built-in Smooth Zoom:** Per-VSync zoom smoother injected into the camera app with smooth Wide↔UW transitions and instant 1:1 pinch-to-zoom.
+- **Zoomed Photo OIS Fix:** Keeps Main camera OIS active when zooming past `1.0x` in Photo mode.
+- **Pro Mode 10-bit RAW Photo:** Unlocks 10-bit `.dng` RAW capture in Pro Photo on OOS16, HyperOS, and Universal Leica.
+- **OOS16 Pro & Flash Fix:** Fixes black output on Pro JPG, Flash ON, and Torch captures on OxygenOS 16 ports.
+- **Canon Log Video (`Pro Video`):** Unlocks Video Log across `720p`, `1080p 30/60fps`, and `4K 30fps` on all lenses using the official **Canon Log (`C-Log 1`)** curve (`7.3%–100% IRE`, artifact-free highlights, muted Log saturation, sharpening disabled).
+- **Upgraded Video Bitrates:** Higher Log-ready bitrates (`4K`: 63M HEVC / 78M H.264; `1080p`: 33M / 42M; `720p`: 19M / 25M) and `1080p60` support.
+- **Image Quality Tuning:** Balanced noise reduction (clean shadows without watercolor smear), natural calibrated colors, full `0.6x` distortion correction (LDC), and crisp halo-free sharpening.
+
+## Video Log Grading (DaVinci Resolve CST)
+- **Shooting EV:** `EV 0` indoors, `EV -0.7` to `-1.0` outdoors / bright highlights.
+- **Input Color Space:** `Rec.709`
+- **Input Gamma:** `Canon Log`
+- **Output:** `Rec.709` / `Rec.709` (or `Gamma 2.4`, or `Cineon Film Log` for 2383 LUTs)
+- **Exposure:** Pull down `~-2.4` stops (if shot at `EV 0`) or `~-1.4` stops (if shot at `EV -1`), and add `+15–25%` saturation to taste.
 
 ## Installation
-1. Download `garnet-lens-switch-module-v1.8.1.zip` from [Releases](https://github.com/vael01id/garnet-switch-lens-module/releases/latest).
+1. Download `garnet-cam-tweaks-v1.9.0.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
 2. If you use **Klee Zoom Mod** (LSPosed / Vector), remove `com.android.camera` from its scope.
 3. Flash in Magisk / KernelSU / APatch and reboot.
-4. Check `/data/adb/modules/garnet_oos16_uw_fix/patch.log` if you want to inspect patch status.
+4. Optional: check `/data/adb/modules/garnet_oos16_uw_fix/patch.log` to verify patch status.
 
 ## Uninstall
 Remove the module from your root manager and reboot.
