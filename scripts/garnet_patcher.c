@@ -1801,6 +1801,44 @@ static int apply_raw_log_patches(uint8_t *dex, size_t dlen, int *out_zlog_hooked
                             if (out_zlog_hooked) *out_zlog_hooked = 1;
                         }
                     }
+                } else if (clen >= 80 && clen <= 300) {
+                    /* Unlock Video Log across all resolutions/fps: prevent resolution change from turning LOG off */
+                    static const uint8_t sig_b[12] = {
+                        0x13, 0x03, 0x1e, 0x08, 0x33, 0x32, 0x03, 0x00, 0x28, 0x05, 0x12, 0x02
+                    };
+                    size_t sb = find_bytes(code, clen, sig_b, 12, 0);
+                    if (sb != (size_t)-1 && sb + 20 <= clen &&
+                        code[sb + 12] == 0x71 && code[sb + 13] == 0x20 &&
+                        code[sb + 16] == 0x20 && code[sb + 17] == 0x00 &&
+                        code[sb + 18] == 0x0e && code[sb + 19] == 0x00) {
+                        memset(code + sb + 12, 0, 6);
+                        edits++;
+                    }
+                } else if (clen >= 1000) {
+                    /* Unlock Video Log across 720p/1080p/60fps/4K: bypass ComponentConfigVideoQuality 4K30 lock */
+                    static const uint8_t k800[2] = {0x00, 0x08};
+                    for (size_t pos = 0; pos + 2 <= clen; ) {
+                        size_t q = find_bytes(code, clen, k800, 2, pos);
+                        if (q == (size_t)-1) break;
+                        pos = q + 2;
+                        if (q >= 18 && q + 32 <= clen) {
+                            size_t b = q - 18;
+                            uint16_t off = rd16(code + b + 2);
+                            if (code[b] == 0x38 && (off == 0x1c || off == 0x1d) &&
+                                code[b + 4] == 0x77 && code[b + 10] == 0x0a &&
+                                code[b + 12] == 0x39 && rd16(code + b + 14) == 0x000e &&
+                                code[b + 16] == 0x13 &&
+                                code[b + 28] == 0x13 && rd16(code + b + 30) == 0x001e &&
+                                code[b + 46] == 0x13 && rd16(code + b + 48) == 0x081e) {
+                                code[b] = 0x28;
+                                code[b + 1] = (uint8_t)off;
+                                code[b + 2] = 0;
+                                code[b + 3] = 0;
+                                edits++;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
