@@ -1,4 +1,6 @@
 import android.animation.ValueAnimator;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.TonemapCurve;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
@@ -7,6 +9,7 @@ import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.WeakHashMap;
 
 /**
  * Klee-style per-frame exponential log-zoom smoother injected directly into
@@ -16,7 +19,8 @@ import java.lang.reflect.Modifier;
  * via a zero-resize trampoline using existing DEX string/method IDs
  * ("ZoomManager" / "apply"). Fully ProGuard-independent.
  */
-public final class ZoomManager {
+public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener {
+    private static final ZoomManager TICK_LISTENER = new ZoomManager();
     private static final String TAG = "GarnetZoomSmoother";
     private static final float TAU_MS = 115.0f;                  // responsive ease-out time constant
     private static final float ZOOM_OUT_ALPHA_SCALE = 0.36f;     // ultra-smooth log-zoom deceleration on zoom out
@@ -50,15 +54,37 @@ public final class ZoomManager {
     private static Method cachedGetZoom = null;
     private static Field cachedZoomField = null;
 
+    // Cached state for 8-bit Rec.709 Video Log curve injection
+    private static final double LOG10_81 = Math.log10(81.0);
+    private static TonemapCurve cachedLogCurve = null;
+    private static final WeakHashMap<CaptureRequest.Builder, Boolean> logAppliedBuilders =
+            new WeakHashMap<CaptureRequest.Builder, Boolean>();
+    private static Object cachedDataGlobal = null;
+    private static Method cachedGlobalGetBool = null;
+    private static Method cachedGlobalGetInt = null;
+    private static Boolean lastLoggedVideoLog = null;
+
     private ZoomManager() {}
 
+    @Override
+    public void onAnimationUpdate(ValueAnimator animation) {
+        onTick();
+    }
+
     /**
-     * Entrypoint called from Lt5/f;.a0(FI)Z.
+     * Entrypoint called from Lt5/f;.a0(FI)Z, or from CaptureRequestBuilder zoom applier
+     * for 8-bit Rec.709 Video Log injection when a CaptureRequest.Builder is passed.
      *
      * @return Boolean.TRUE if intercepted by the smoother (caller returns true),
      *         or null to fall through to the original Lt5/f;.a0 implementation.
      */
     public static Object apply(Object zm, Object ratioObj, Object modeObj) {
+        if (zm instanceof CaptureRequest.Builder) {
+            return applyVideoLog((CaptureRequest.Builder) zm);
+        }
+        if (modeObj instanceof CaptureRequest.Builder) {
+            return applyVideoLog((CaptureRequest.Builder) modeObj);
+        }
         if (inCallback || zm == null || ratioObj == null || modeObj == null) {
             return null;
         }
@@ -249,12 +275,7 @@ public final class ZoomManager {
         anim.setDuration(10000L);
         anim.setRepeatCount(ValueAnimator.INFINITE);
         anim.setInterpolator(new LinearInterpolator());
-        anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
-            @Override
-            public void onAnimationUpdate(ValueAnimator animation) {
-                onTick();
-            }
-        });
+        anim.addUpdateListener(TICK_LISTENER);
         ticker = anim;
         isAnimating = true;
         lastFrameTimeMs = SystemClock.uptimeMillis();
@@ -358,5 +379,149 @@ public final class ZoomManager {
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    /** Injects 8-bit Rec.709 Video Log tone curve in Pro Video when LOG toggle is ON. */
+    private static Object applyVideoLog(CaptureRequest.Builder builder) {
+        try {
+            boolean active = isProVideoLogEnabled();
+            if (lastLoggedVideoLog == null || lastLoggedVideoLog.booleanValue() != active) {
+                lastLoggedVideoLog = Boolean.valueOf(active);
+                Log.i(TAG, "videoLog curve " + (active ? "enabled" : "disabled"));
+            }
+            if (active) {
+                builder.set(CaptureRequest.TONEMAP_MODE,
+                        Integer.valueOf(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE));
+                builder.set(CaptureRequest.TONEMAP_CURVE, getLogCurve());
+                synchronized (logAppliedBuilders) {
+                    logAppliedBuilders.put(builder, Boolean.TRUE);
+                }
+            } else {
+                boolean wasSet;
+                synchronized (logAppliedBuilders) {
+                    wasSet = (logAppliedBuilders.remove(builder) != null);
+                }
+                if (wasSet) {
+                    builder.set(CaptureRequest.TONEMAP_MODE,
+                            Integer.valueOf(CaptureRequest.TONEMAP_MODE_HIGH_QUALITY));
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "applyVideoLog error", t);
+        }
+        return null;
+    }
+
+    private static boolean ensureDataGlobal() {
+        if (cachedDataGlobal != null && cachedGlobalGetBool != null && cachedGlobalGetInt != null) {
+            return true;
+        }
+        ClassLoader cl = ZoomManager.class.getClassLoader();
+        String[] candidates = {"Y.a", "Z.a", "X.a", "a0.a", "W.a", "b0.a"};
+        for (int i = 0; i < candidates.length; i++) {
+            Class<?> repoCls;
+            try {
+                repoCls = Class.forName(candidates[i], false, cl);
+            } catch (Throwable ignored) {
+                continue;
+            }
+            Method[] methods;
+            try {
+                methods = repoCls.getDeclaredMethods();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (int j = 0; j < methods.length; j++) {
+                Method m = methods[j];
+                if (!Modifier.isStatic(m.getModifiers()) || m.getParameterTypes().length != 0) {
+                    continue;
+                }
+                try {
+                    m.setAccessible(true);
+                    Object obj = m.invoke(null);
+                    if (obj == null) continue;
+                    Method ma = obj.getClass().getMethod("a");
+                    if (ma.getReturnType() == String.class
+                            && "camera_settings_global".equals(ma.invoke(obj))) {
+                        Method mg = findTwoArgGetter(obj.getClass(), "g", boolean.class);
+                        Method mi = findTwoArgGetter(obj.getClass(), "i", int.class);
+                        if (mg != null && mi != null) {
+                            cachedDataGlobal = obj;
+                            cachedGlobalGetBool = mg;
+                            cachedGlobalGetInt = mi;
+                            Log.i(TAG, "bound DataItemGlobal " + candidates[i] + "." + m.getName()
+                                    + " -> " + obj.getClass().getName());
+                            return true;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return false;
+    }
+
+    private static Method findTwoArgGetter(Class<?> cls, String preferredName, Class<?> valType) {
+        try {
+            Method g = cls.getMethod(preferredName, String.class, valType);
+            if (g.getReturnType() == valType) {
+                g.setAccessible(true);
+                return g;
+            }
+        } catch (Throwable ignored) {
+        }
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Method m : c.getDeclaredMethods()) {
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt.length == 2 && pt[0] == String.class && pt[1] == valType
+                        && m.getReturnType() == valType) {
+                    m.setAccessible(true);
+                    return m;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isProVideoLogEnabled() {
+        try {
+            if (!ensureDataGlobal()) {
+                return false;
+            }
+            Object modeObj = cachedGlobalGetInt.invoke(
+                    cachedDataGlobal, "pref_camera_mode_key_intent_0", Integer.valueOf(0));
+            int mode = (modeObj instanceof Integer) ? ((Integer) modeObj).intValue() : 0;
+            if (mode != 180 && mode != 164) {
+                return false;
+            }
+            String key = (mode == 164)
+                    ? "pref_camera_pro_video_log_format_cinemaster"
+                    : "pref_camera_pro_video_log_format";
+            Object gr = cachedGlobalGetBool.invoke(cachedDataGlobal, key, Boolean.FALSE);
+            return (gr instanceof Boolean) && ((Boolean) gr).booleanValue();
+        } catch (Throwable t) {
+            Log.e(TAG, "isProVideoLogEnabled error", t);
+            return false;
+        }
+    }
+
+    private static TonemapCurve getLogCurve() {
+        TonemapCurve c = cachedLogCurve;
+        if (c != null) {
+            return c;
+        }
+        float[] pts = new float[128];
+        for (int i = 0; i < 64; i++) {
+            float t = i / 63.0f;
+            float x = (i == 63) ? 1.0f : (t * t);
+            float y = (float) (0.090 + 0.850 * Math.log10(1.0 + 80.0 * x) / LOG10_81);
+            if (i == 0) y = 0.090f;
+            if (i == 63) y = 0.940f;
+            pts[i * 2] = x;
+            pts[i * 2 + 1] = y;
+        }
+        c = new TonemapCurve(pts, pts, pts);
+        cachedLogCurve = c;
+        return c;
     }
 }

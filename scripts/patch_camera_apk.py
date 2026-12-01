@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Applies all v1.6 DEX bytecode patches and injects the 4-byte aligned STORED
+Applies all v1.8.0 DEX bytecode patches and injects the 4-byte aligned STORED
 ZoomManager smoother (`classes8.dex`) into the stock MIUI/Leica `com.android.camera.apk`
 used on garnet OxygenOS 16 port.
 
@@ -78,7 +78,7 @@ LZ1L_NEW = (
     "00000000"          # nop; nop
 )
 
-# video/z;->k (H.264 cooler bitrate boost: 1080p30 20M->40M, 4K30/1080p60 50M->60M)
+# video/z;->k (H.264 Video Log bitrate boost: 720p->25M, 1080p->42M, 4K->78M)
 H264_EXP = (
     "62024c306e10b00902000c0262033bd75263fc44526412452207fe23701060d1"
     "07006e2066d137001a0370106e206ad137006e2066d147001a0391106e206ad1"
@@ -89,9 +89,27 @@ H264_EXP = (
     "02021200"
 )
 H264_NEW = (
-    "02021200140340787d0135320500da020202285914030087930335325500da02"
-    "0206db020205284f" + ("00" * 156)
+    "02021200140300127a0034321c001403c0e1e40035320600140240787d012812"
+    "1403003fab0135320600140280de80022809140300879303353205001402802f"
+    "a604" + ("00" * 130)
 )
+HEVC_EXP = (
+    "28335277553f2830"
+    "62011a456e20a8d301000a0638061e006e20acd301000c001f008b2438001300"
+    "722022d450000a0138010d00722026d450000c071f07fc237110bad007000a07"
+    "280f5277553f280c6e2027d103000c002321782b7130032c04015277553f"
+)
+HEVC_NEW = (
+    "28065277553f28035277553f"
+    "140000127a0034071c001400c0e1e400350706001407c0ea210128121400003f"
+    "ab01350706001407408af7012809140000879303350705001407c04dc103" + ("00" * 28)
+)
+RAW_CB_EXP = "07011f0175286e10ece401000b016e10271f07000b0431010104380113005461e4de6e10a9e401000a0139010b005461e4de7120bfe471000c01380103000710"
+RAW_CB_NEW = "2001752838011e0007011f0175286e10ece401000b016e10271f07000b043101010438010f005461e4de7120bfe471000c013801070007100000000000000000"
+ZLOG_TR = "1a06067f711052d006000c061a07ca8a1c08ef232430732b88080c086e3067d076080c062430782bed0f0c0712086e30e3d18607"
+ZLOG_B0_EXP = "2207fe231a08cc8c702062d187007110e7e60e000a086e2066d187006e206ad137006e2065d117001a018b0e6e206ad1170054ff25de6e2069d1f7006e206ad147006e2069d107001a0fd90b6e206ad1f7006e2069d167006e1077d107000c0f2320782b7130032cf500"
+ZLOG_B1_EXP = "2206fe231a07d08c702062d176007110e7e60e000a076e2066d176001a078a0e6e206ad176006e2065d116006e206ad146006e2069d1f6006e206ad106006e2069d136006e1077d106000c0f2320782b7130032cf500"
+ZLOG_B2_EXP = "2207fe231a08cf8c702062d187007110e7e60e000a086e2066d187006e206ad137006e2065d117006e206ad147006e2069d1f7006e206ad107006e2069d167006e1077d107000c0f7120082cf500"
 
 # Common->M0()[F: smooth ~500ms ease-out spline timing on L0=[0.5,1,2,5,10,15,50,125]
 M0_EXP_HEX = struct.pack("<8f", 0.0, 126.0, 253.0, 420.0, 547.0, 621.0, 840.0, 1000.0).hex()
@@ -125,8 +143,17 @@ DEX_PATCHES = {
         ("Lr3/d;->s0 (keep Photo SAT OIS enabled > 1.0x zoom)", 0x83EC34, "3d000800", "29000800"),
         ("applySATUltraWideLDC (bypass B0 check for SAT UW LDC)", 0x876A4C, "38050900", "00000000"),
         ("BaseModule;->updateUltraWideLDC (bypass B0 check for SAT UW LDC)", 0x514994, "38002e00", "00000000"),
-        ("video/z;->k (H.264 cooler bitrate boost: 20M->40M, 50M->60M)", 0x568B8E, H264_EXP, H264_NEW),
-        ("video/I;->a (HEVC bitrate 1.33x cooler boost: 15.4M->20.5M, 38.5M->51.3M)", 0x560704, "280f5277553f280c6e2027d103000c002321782b7130032c04015277553f", "280a5277553f280c5277553f0f07000000000000da070704db0707030f07"),
+        ("video/z;->k (H.264 Video Log bitrate: 720p->25M, 1080p->42M, 4K->78M)", 0x568B8E, H264_EXP, H264_NEW),
+        ("video/I;->a (HEVC Video Log bitrate: 720p->19M, 1080p->33M, 4K->63M)", 0x5606BC, HEVC_EXP, HEVC_NEW),
+        ("Lw5/Q$f;->onImageAvailable (guard Lw5/T check-cast for RAW shot)", 0x870EC6, RAW_CB_EXP, RAW_CB_NEW),
+        ("Lw5/e;->v2 (unlock Pro Photo RAW item 237)", 0x89460C, "38002700", "00000000"),
+        ("Lw5/d;->A0 (unlock Video Log format)", 0x888224, "545047e039003c00", "12100f0000000000"),
+        ("Lw5/e;->a3 (unlock Video Log per-lens gate)", 0x890A70, "39016700", "0f020000"),
+        ("Lw5/E;->P0 B0 (8-bit Video Log TonemapCurve AnyCrop trampoline)", 0x86951C, ZLOG_B0_EXP, ZLOG_TR + ("00" * 54)),
+        ("Lw5/E;->P0 B1 (8-bit Video Log TonemapCurve trampoline)", 0x8695C2, ZLOG_B1_EXP, ZLOG_TR + ("00" * 34)),
+        ("Lw5/E;->P0 B2 (8-bit Video Log TonemapCurve trampoline)", 0x86963A, ZLOG_B2_EXP, ZLOG_TR + ("00" * 26)),
+        ("Lw5/v0;->o (TEMPLATE_PREVIEW fixes OOS16 black Pro/Flash JPG & TFE0 ROI=0)", 0x8A0670, "6202a430", "6202a330"),
+        ("Lw5/Q;->y1 (NOP applyZsl Q0 so TEMPLATE_PREVIEW capture does not stall)", 0x87EA92, "71203ae34100", "000000000000"),
         (
             "Lt5/f;.a0(FI)Z (Klee-style ZoomManager.apply smoother trampoline)",
             0x84FA46,
@@ -236,7 +263,7 @@ def append_stored_dex(apk_buf: bytearray, dex_name: str, dex_data: bytes) -> byt
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Apply v1.6 DEX patches + ZoomManager smoother to stock com.android.camera.apk")
+    ap = argparse.ArgumentParser(description="Apply v1.8.0 DEX patches + ZoomManager smoother/VideoLog to stock com.android.camera.apk")
     ap.add_argument("--stock-apk", required=True, help="Path to stock com.android.camera.apk")
     ap.add_argument("--out-apk", required=True, help="Output path for patched APK")
     args = ap.parse_args()
