@@ -861,6 +861,23 @@ static int patch_hal_camera_qcom(uint8_t *buf, size_t sz) {
         memcpy(buf + ois_pos + 12, OIS_MODE0_REP, sizeof(OIS_MODE0_REP));
         edits++;
     }
+    /* IPEASF331 anti-oversharpening: guaranteed EDGE_MODE=OFF bypass + Layer1=0.25x + Layer2=0.0x */
+    size_t asf_pos = 0;
+    if (find_unique(buf, sz, ASF331_BYPASS_CTX, sizeof(ASF331_BYPASS_CTX), &asf_pos) == 1 &&
+        (asf_pos & 3) == 0 && is_in_rx_seg(buf, sz, asf_pos, sizeof(ASF331_BYPASS_CTX))) {
+        memcpy(buf + asf_pos + 28, ASF331_BYPASS_REP, sizeof(ASF331_BYPASS_REP));
+        edits++;
+    }
+    if (find_unique(buf, sz, ASF331_L1_CTX, sizeof(ASF331_L1_CTX), &asf_pos) == 1 &&
+        (asf_pos & 3) == 0 && is_in_rx_seg(buf, sz, asf_pos, sizeof(ASF331_L1_CTX))) {
+        memcpy(buf + asf_pos + 8, ASF331_L1_REP, sizeof(ASF331_L1_REP));
+        edits++;
+    }
+    if (find_unique(buf, sz, ASF331_L2_CTX, sizeof(ASF331_L2_CTX), &asf_pos) == 1 &&
+        (asf_pos & 3) == 0 && is_in_rx_seg(buf, sz, asf_pos, sizeof(ASF331_L2_CTX))) {
+        memcpy(buf + asf_pos + 8, ASF331_L2_REP, sizeof(ASF331_L2_REP));
+        edits++;
+    }
     /* Titan640 (SM7435 / garnet) IPEANR121Titan640::PackIQRegisterSetting selective anti-watercolor NR:
      * Bypass ONLY blurry CYLPF ([x8,#0x114] |= 0x2) on Pass 0 (Full) while keeping edge-preserving RNF ([x8,#0x4]),
      * DCBlend2 ([x8,#0xb8]), DS4/DS16/DS64 passes, and Chroma 100% active for clean indoor walls + crisp detail. */

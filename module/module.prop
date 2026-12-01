@@ -1,6 +1,6 @@
 id=garnet_oos16_uw_fix
 name=Garnet Cam Tweaks
-version=v1.9.0
-versionCode=190
+version=v1.9.1
+versionCode=191
 author=Vael
-description=Universal anti-bootloop camera tweaks for garnet (OOS16, HyperOS, AOSP): native lens switching, smooth zoom, zoomed OIS fix, Pro 10-bit RAW, Canon Log video (720p/1080p/4K), higher bitrates, OOS16 Pro/Flash fix, balanced NR, calibrated colors & full 0.6x LDC.
+description=Universal anti-bootloop camera tweaks for garnet (OOS16, HyperOS, AOSP): native lens switching, smooth zoom, zoomed OIS fix, Pro 10-bit RAW, Canon Log video (720p/1080p/4K), higher bitrates, OOS16 Pro/Flash fix, balanced NR, reduced oversharpening, calibrated colors & full 0.6x LDC.
