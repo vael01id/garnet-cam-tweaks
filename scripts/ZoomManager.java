@@ -54,17 +54,13 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener {
     private static Method cachedGetZoom = null;
     private static Field cachedZoomField = null;
 
-    // Cached state for 8-bit Rec.709 Video Log curve injection
-    private static final double LOG10_71 = Math.log10(71.0);
+    // Cached state for 8-bit Rec.709 Sony S-Log3 curve injection
     private static TonemapCurve cachedLogCurve = null;
     private static final WeakHashMap<CaptureRequest.Builder, Boolean> logAppliedBuilders =
             new WeakHashMap<CaptureRequest.Builder, Boolean>();
     private static Object cachedDataGlobal = null;
     private static Method cachedGlobalGetBool = null;
     private static Method cachedGlobalGetInt = null;
-    private static Object cachedCompatImpl = null;
-    private static Method cachedApplySaturation = null;
-    private static boolean compatSatLookupDone = false;
     private static Boolean lastLoggedVideoLog = null;
 
     private ZoomManager() {}
@@ -398,7 +394,6 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener {
                 builder.set(CaptureRequest.TONEMAP_CURVE, getLogCurve());
                 builder.set(CaptureRequest.EDGE_MODE,
                         Integer.valueOf(CaptureRequest.EDGE_MODE_OFF));
-                applyCompatSaturation(builder, 1);
                 synchronized (logAppliedBuilders) {
                     logAppliedBuilders.put(builder, Boolean.TRUE);
                 }
@@ -412,7 +407,6 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener {
                             Integer.valueOf(CaptureRequest.TONEMAP_MODE_HIGH_QUALITY));
                     builder.set(CaptureRequest.EDGE_MODE,
                             Integer.valueOf(CaptureRequest.EDGE_MODE_FAST));
-                    applyCompatSaturation(builder, 3);
                 }
             }
         } catch (Throwable t) {
@@ -514,43 +508,24 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener {
         }
     }
 
-    private static void applyCompatSaturation(CaptureRequest.Builder builder, int level) {
-        try {
-            if (!compatSatLookupDone) {
-                compatSatLookupDone = true;
-                ClassLoader cl = ZoomManager.class.getClassLoader();
-                Class<?> compatCls = Class.forName(
-                        "com.android.camera2.compat.MiCameraCompat", false, cl);
-                Object impl = compatCls.getMethod("instance").invoke(null);
-                if (impl != null) {
-                    Method m = impl.getClass().getMethod(
-                            "applySaturation", CaptureRequest.Builder.class, int.class);
-                    m.setAccessible(true);
-                    cachedCompatImpl = impl;
-                    cachedApplySaturation = m;
-                }
-            }
-            if (cachedCompatImpl != null && cachedApplySaturation != null) {
-                cachedApplySaturation.invoke(cachedCompatImpl, builder, Integer.valueOf(level));
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
     private static TonemapCurve getLogCurve() {
         TonemapCurve c = cachedLogCurve;
         if (c != null) {
             return c;
         }
-        // Strictly uniform x = i / 63.0f: Qualcomm CamX IPEGamma161 ignores x and indexes y[0..63] uniformly.
+        // Official Sony S-Log3 OETF sampled uniformly at x = i / 63.0f (CamX IPEGamma161 ignores x).
+        // DaVinci Resolve CST: Input Color Space = Rec.709, Input Gamma = Sony S-Log3.
         float[] pts = new float[128];
         for (int i = 0; i < 64; i++) {
-            float x = (i == 63) ? 1.0f : (i / 63.0f);
-            float y = (float) (0.130 + 0.760 * Math.log10(1.0 + 70.0 * x) / LOG10_71);
-            if (i == 0) y = 0.130f;
-            if (i == 63) y = 0.890f;
-            pts[i * 2] = x;
-            pts[i * 2 + 1] = y;
+            double x = (i == 63) ? 1.0 : (i / 63.0);
+            double y;
+            if (x >= 0.01125000) {
+                y = (420.0 + Math.log10((x + 0.01) / (0.18 + 0.01)) * 261.5) / 1023.0;
+            } else {
+                y = (x * (171.2102946929 - 95.0) / 0.01125000 + 95.0) / 1023.0;
+            }
+            pts[i * 2] = (float) x;
+            pts[i * 2 + 1] = (float) y;
         }
         c = new TonemapCurve(pts, pts, pts);
         cachedLogCurve = c;
