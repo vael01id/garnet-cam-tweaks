@@ -1,6 +1,6 @@
 # Garnet Cam Tweaks
 
-Universal, **anti-bootloop** Magisk / KernelSU / APatch camera module for **Poco X6 5G / Redmi Note 13 Pro 5G (`garnet`)**.
+Universal, Magisk / KernelSU / APatch camera module for **Poco X6 5G / Redmi Note 13 Pro 5G (`garnet`)**.
 
 ## Compatibility
 - **Device:** `garnet` (Poco X6 5G / Redmi Note 13 Pro 5G)
@@ -9,7 +9,6 @@ Universal, **anti-bootloop** Magisk / KernelSU / APatch camera module for **Poco
 - **Root:** Magisk / KernelSU / APatch *(no LSPosed required)*
 
 ## Features
-- **Anti-Bootloop Design:** Zero `/system` or `/vendor` overlay; patches and bind-mounts post-boot only, and auto-re-patches after ROM/APK updates.
 - **Native Lens Switching:** Smooth `0.6x ↔ 1x ↔ 10x` switching across Photo, Video, UltraWide, Macro, 64MP, and Pro modes with `[0.6x, 1x, 3x, 5x, 10x]` quick zoom buttons.
 - **Built-in Smooth Zoom:** Per-VSync zoom smoother injected into the camera app with smooth Wide↔UW transitions and instant 1:1 pinch-to-zoom.
 - **Zoomed Photo OIS Fix:** Keeps Main camera OIS active when zooming past `1.0x` in Photo mode.
