@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Applies all v1.8.0 DEX bytecode patches and injects the 4-byte aligned STORED
+Applies all v2.0.0 DEX bytecode patches and injects the 4-byte aligned STORED
 ZoomManager smoother (`classes8.dex`) into the stock MIUI/Leica `com.android.camera.apk`
 used on garnet OxygenOS 16 port.
 
@@ -132,8 +132,21 @@ DEX_PATCHES = {
         ("FragmentDualCameraAdjust;->provideAnimateElement (fallback Y LinearOutSlowInInterpolator)", 0x7C7E46, "220ecc0b701002290e00", "220ecc167010177a0e00"),
         ("FragmentDualCameraAdjust;->provideAnimateElement (fallback Y 100ms -> 500ms)", 0x7C7EDC, "160e6400", "160ef401"),
         ("FragmentDualCameraAdjust;->provideAnimateElement (fallback Y 150ms -> 500ms)", 0x7C7EF8, "160e9600", "160ef401"),
+        (
+            "ExtraAdapter.<init> (Open Gate 4:3 top-menu toggle hook)",
+            0x7FF248,
+            "7100bfe900000a0538051c006e102e1902000c0214050b000c7f6e20641a52000a0259125a83823214036666663fc8328722591264838242c832872259126583",
+            "1a008dd712126e20dddf20000c007110fade00000c0012032324af301c0583294d0504031a054a8a6e300adf50040c002324b4304d0104036e3066e030040000",
+        ),
     ],
     "classes2.dex": [
+        (
+            "video/H;.m (Open Gate 4:3 profile override hook)",
+            0x560342,
+            "540204455223593f5222573f71005d0700000c046e20580714000c0139010d001a014cc612022322782b7130032c19020201140028201c049a081405048000006e3011e651040c0183348326ce6471521ee141350c015b01fd441a024bc671209c0512000c0112022322782b7130032c190228df",
+            "1a04067f1215711052d004000c0412062357732b1c08ef234d0807061a08ca8a6e3067d084070c042357782b4d0007066e30e3d1640702011400" + ("00" * 58),
+        ),
+        ("Lw5/d;.<init> (bypass MIUI-only gate before getAllVendorKeys on OOS16)", 0x887C32, "7100940a00000a0438042a00", "00" * 12),
         ("ZoomRatioToggleView;->b (neutralize AnimatorSet.setDuration 400L -> 0L)", 0x5A7E2E, "16009001", "16000000"),
         ("LD3/e;->C()I (Native Photo SAT roleId 60 -> 62 = cameraId 4)", 0x4B797C, "13033c00", "13033e00"),
         ("LD3/e;->K()Z (Native Photo SAT hasSATCamera roleId 60 -> 62)", 0x4B7CAA, "13023c00", "13023e00"),
@@ -186,6 +199,7 @@ DEX_PATCHES = {
         ("Common;->M0()[F (smooth ~500ms ease-out spline timing)", 0x46A2C8, M0_EXP_HEX, M0_NEW_HEX),
     ],
     "classes5.dex": [
+        ("PaintConditionUtil (WYSIWYG 4:3 viewfinder when Open Gate active)", 0x3B3ACA, "1a0f6e7b1a0093087140392b6e0f0c0e239f482b1a00a25571300534e00f", "1300a200320e06001300b400330e0900711081a902000c00380003001206"),
         ("LZa/g;->i (graceful fallback, no IllegalStateException)", 0x498BBA, "38005400", "00000000"),
     ],
 }

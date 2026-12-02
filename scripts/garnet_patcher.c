@@ -812,43 +812,8 @@ static int patch_hal_camera_qcom(uint8_t *buf, size_t sz) {
             edits++;
         }
     }
-    /* Titan640 (SM7435 / garnet) IPETF121Titan640::PackIQRegisterSetting multi-scale Luma temporal NR:
-     * Pass 0 (Full): 87.5% (v - (v>>3)) Luma temporal blend (crushes indoor & shadow noise cleanly)
-     * Pass 1/2/3 (DS4/DS16/DS64): 100% stock temporal NR; Chroma 100%. */
-    size_t t640_pos = 0;
-    if (find_unique(buf, sz, TF121_HOOK_CTX, sizeof(TF121_HOOK_CTX), &t640_pos) == 1 &&
-        (t640_pos & 3) == 0 && is_in_rx_seg(buf, sz, t640_pos, sizeof(TF121_HOOK_CTX))) {
-        uint64_t hook_pc = t640_pos + 20, cave = 0;
-        if (alloc_rx_cave_for(buf, sz, hook_pc, 16, 0x60, &cave) == 0) {
-            static const uint32_t tf121_cave[21] = {
-                0xb4000297u, /* cbz  x23, done                  */
-                0x394522edu, /* ldrb w13, [x23, #0x148]         */
-                0x4b4d0dadu, /* sub  w13, w13, w13, lsr #3      */
-                0x390522edu, /* strb w13, [x23, #0x148]         */
-                0x394526edu, /* ldrb w13, [x23, #0x149]         */
-                0x4b4d0dadu, /* sub  w13, w13, w13, lsr #3      */
-                0x390526edu, /* strb w13, [x23, #0x149]         */
-                0x3945d2edu, /* ldrb w13, [x23, #0x174]         */
-                0x4b4d0dadu, /* sub  w13, w13, w13, lsr #3      */
-                0x3905d2edu, /* strb w13, [x23, #0x174]         */
-                0x910542eau, /* add  x10, x23, #0x150           */
-                0x5280012bu, /* mov  w11, #9                    */
-                0xb940014du, /* ldr  w13, [x10]                 */
-                0x12009daeu, /* and  w14, w13, #0x00ff00ff      */
-                0x53037dceu, /* lsr  w14, w14, #3               */
-                0x120091ceu, /* and  w14, w14, #0x001f001f      */
-                0x4b0e01adu, /* sub  w13, w13, w14 (87.5% Luma) */
-                0xb800454du, /* str  w13, [x10], #4             */
-                0x7100056bu, /* subs w11, w11, #1               */
-                0x54ffff21u, /* b.ne loop                       */
-                0x2a1f03f4u  /* mov  w20, wzr (orig)            */
-            };
-            for (int i = 0; i < 21; i++) wr32(buf + cave + (uint64_t)i * 4, tf121_cave[i]);
-            wr32(buf + cave + 84, arm64_b(cave + 84, hook_pc + 4, 0));
-            wr32(buf + hook_pc, arm64_b(hook_pc, cave, 0));
-            edits++;
-        }
-    }
+    /* Titan640 (SM7435 / garnet) IPETF121Titan640: keep 100% stock temporal NR across all passes
+     * so indoor/low-light 1080p/4K/Open Gate video stays clean while ANR121 anti-watercolor stays active. */
     /* Keep OIS in active mode 0 above ZoomThreshold in both OIS_MANAGER & APOIS */
     size_t ois_pos = 0;
     if (find_unique(buf, sz, OIS_MGR_ZOOM_CTX, sizeof(OIS_MGR_ZOOM_CTX), &ois_pos) == 1 &&
@@ -1034,7 +999,35 @@ static int patch_hal_chi_override(uint8_t *buf, size_t sz) {
     memcpy(buf + cave2, c2, sizeof(c2));
     wr32(buf + cave2 + 28, arm64_b(cave2 + 28, h2_pc + 4, 0));
     wr32(buf + h2_pc, arm64_b(h2_pc, cave2, 0));
-    return 15;
+
+    int edits = 15;
+    size_t ipa_pos = 0;
+    if (find_unique(buf, sz, CHI_IPA_25FPS_CTX, sizeof(CHI_IPA_25FPS_CTX), &ipa_pos) == 1 &&
+        (ipa_pos & 3) == 0 && is_in_rx_seg(buf, sz, ipa_pos, sizeof(CHI_IPA_25FPS_CTX))) {
+        memcpy(buf + ipa_pos, CHI_IPA_30FPS_REP, sizeof(CHI_IPA_30FPS_REP));
+        edits++;
+    }
+    /* Route <=30fps 16:9 Video Wide(0)/UW(2) to matching-width 4:3 30fps mode (Open Gate IQ/color/NR) */
+    size_t m0_pos = 0;
+    if (find_unique(buf, sz, CHI_MODE0_CTX, sizeof(CHI_MODE0_CTX), &m0_pos) == 1 &&
+        (m0_pos & 3) == 0 && is_in_rx_seg(buf, sz, m0_pos, sizeof(CHI_MODE0_CTX))) {
+        uint64_t m0_pc = m0_pos + 12, cave3 = 0;
+        if (alloc_rx_cave_for(buf, sz, m0_pc, 16, 0x80, &cave3) == 0) {
+            static const uint32_t m0_cave[30] = {
+                0xaa1803e0u, 0xb40003b8u, 0xb400039cu, 0x121e7a68u, 0x35000348u,
+                0xb9403b09u, 0x71007d3fu, 0x540002e8u, 0x2942af0au, 0x0b0b056cu,
+                0x6b0a059fu, 0x54000262u, 0xaa1c03e8u, 0xeb18011fu, 0x54000202u,
+                0x2942ad09u, 0x6b0a013fu, 0x54000161u, 0x0b0b056cu, 0x6b09059fu,
+                0x54000103u, 0xb940390cu, 0x7100719fu, 0x540000a3u, 0x7100819fu,
+                0x54000068u, 0xaa0803e0u, 0x14000003u, 0x91070108u, 0x17fffff0u
+            };
+            for (int i = 0; i < 30; i++) wr32(buf + cave3 + (uint64_t)i * 4, m0_cave[i]);
+            wr32(buf + cave3 + 120, arm64_b(cave3 + 120, m0_pc + 4, 0));
+            wr32(buf + m0_pc, arm64_b(m0_pc, cave3, 0));
+            edits++;
+        }
+    }
+    return edits;
 }
 
 static int cmd_patch_hal(const char *kind, const char *src, const char *dst) {
@@ -1863,6 +1856,252 @@ static int apply_raw_log_patches(uint8_t *dex, size_t dlen, int *out_zlog_hooked
     return edits;
 }
 
+/* Emit `Class.forName("ZoomManager").getMethod("apply", Object.class).invoke(null, v_arg)`.
+ * Uses 5 scratch regs (r_cls, r_one, r_zero, r_arr, r_tmp), all < 16; v_arg < 16.
+ * When use_sub != 0, loads sid_name ("mZoomManager") and calls String.substring(1) (+8 bytes -> 62B),
+ * otherwise loads sid_name ("ZoomManager") directly (54B). */
+static size_t write_zm_apply_refl(uint8_t *dst, uint8_t v_arg,
+                                  uint8_t r_cls, uint8_t r_one, uint8_t r_zero, uint8_t r_arr, uint8_t r_tmp,
+                                  uint16_t sid_name, int use_sub, uint16_t mid_sub,
+                                  uint16_t mid_fn, uint16_t mid_gm, uint16_t mid_in,
+                                  uint16_t sid_ap, uint16_t tid_ob, uint16_t tid_ca, uint16_t tid_oa) {
+    size_t w = 0;
+    /* const-string r_cls, sid_name */
+    dst[w++] = 0x1a; dst[w++] = r_cls; wr16(dst + w, sid_name); w += 2;
+    /* const/4 r_one, 1 */
+    dst[w++] = 0x12; dst[w++] = (uint8_t)(0x10u | r_one);
+    if (use_sub) {
+        /* invoke-virtual {r_cls, r_one}, String.substring(I)String */
+        dst[w++] = 0x6e; dst[w++] = 0x20; wr16(dst + w, mid_sub); w += 2;
+        dst[w++] = (uint8_t)(r_cls | (r_one << 4)); dst[w++] = 0x00;
+        /* move-result-object r_cls */
+        dst[w++] = 0x0c; dst[w++] = r_cls;
+    }
+    /* invoke-static {r_cls}, Class.forName(String)Class */
+    dst[w++] = 0x71; dst[w++] = 0x10; wr16(dst + w, mid_fn); w += 2;
+    dst[w++] = r_cls; dst[w++] = 0x00;
+    /* move-result-object r_cls */
+    dst[w++] = 0x0c; dst[w++] = r_cls;
+    /* const/4 r_zero, 0 */
+    dst[w++] = 0x12; dst[w++] = r_zero;
+    /* new-array r_arr, r_one, [Ljava/lang/Class; */
+    dst[w++] = 0x23; dst[w++] = (uint8_t)(r_arr | (r_one << 4)); wr16(dst + w, tid_ca); w += 2;
+    /* const-class r_tmp, Ljava/lang/Object; */
+    dst[w++] = 0x1c; dst[w++] = r_tmp; wr16(dst + w, tid_ob); w += 2;
+    /* aput-object r_tmp, r_arr[r_zero] */
+    dst[w++] = 0x4d; dst[w++] = r_tmp; dst[w++] = r_arr; dst[w++] = r_zero;
+    /* const-string r_tmp, "apply" */
+    dst[w++] = 0x1a; dst[w++] = r_tmp; wr16(dst + w, sid_ap); w += 2;
+    /* invoke-virtual {r_cls, r_tmp, r_arr}, Class.getMethod(String, Class[])Method */
+    dst[w++] = 0x6e; dst[w++] = 0x30; wr16(dst + w, mid_gm); w += 2;
+    dst[w++] = (uint8_t)(r_cls | (r_tmp << 4)); dst[w++] = r_arr;
+    /* move-result-object r_cls */
+    dst[w++] = 0x0c; dst[w++] = r_cls;
+    /* new-array r_arr, r_one, [Ljava/lang/Object; */
+    dst[w++] = 0x23; dst[w++] = (uint8_t)(r_arr | (r_one << 4)); wr16(dst + w, tid_oa); w += 2;
+    /* aput-object v_arg, r_arr[r_zero] */
+    dst[w++] = 0x4d; dst[w++] = v_arg; dst[w++] = r_arr; dst[w++] = r_zero;
+    /* invoke-virtual {r_cls, r_zero, r_arr}, Method.invoke(Object, Object[])Object */
+    dst[w++] = 0x6e; dst[w++] = 0x30; wr16(dst + w, mid_in); w += 2;
+    dst[w++] = (uint8_t)(r_cls | (r_zero << 4)); dst[w++] = r_arr;
+    return w;
+}
+
+/* Universal ProGuard-independent Open Gate 4:3 DEX patches:
+ *   A. ExtraAdapter.<init>       -> ZoomManager.apply(this) (Open Gate top-menu button in Video & Pro Video)
+ *   B. UserRecordSetting         -> ZoomManager.apply(this) (Open Gate 4:3 profile in Video & Pro Video LOG)
+ *   C. PaintConditionUtil        -> 30B WYSIWYG 4:3 viewfinder when System.getProperty("4x3") != null
+ *   D. CameraCapabilities.<init> -> 12B NOP bypassing MIUI-only gate before getAllVendorKeys (OOS16) */
+static int apply_opengate_patches(uint8_t *dex, size_t dlen, int *out_zm_hooked) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+
+    uint32_t tid_ea    = dex_find_type_id(dex, dlen, &dv, "Lcom/android/camera/fragment/top/ExtraAdapter;");
+    uint32_t sid_ivs   = dex_find_str_id(dex, dlen, &dv, "initVideoSize: cameraCapabilities is null");
+    uint32_t sid_pcu   = dex_find_str_id(dex, dlen, &dv, "PaintConditionUtil");
+    uint32_t sid_4x3   = dex_find_str_id(dex, dlen, &dv, "4x3");
+    uint32_t mid_gp    = (sid_pcu != 0xFFFFFFFFu && sid_4x3 != 0xFFFFFFFFu)
+                         ? dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/System;", "getProperty", "LL")
+                         : 0xFFFFFFFFu;
+    uint32_t mid_gavk  = dex_find_meth_id_shorty(dex, dlen, &dv,
+                             "Landroid/hardware/camera2/impl/CameraMetadataNative;", "getAllVendorKeys", "LL");
+
+    if (tid_ea == 0xFFFFFFFFu && sid_ivs == 0xFFFFFFFFu && mid_gp == 0xFFFFFFFFu &&
+        mid_gavk == 0xFFFFFFFFu) {
+        return 0;
+    }
+
+    /* Reflection IDs for patches A & B */
+    uint32_t sid_zm = 0xFFFFFFFFu, sid_mzm = 0xFFFFFFFFu, sid_ap = 0xFFFFFFFFu;
+    uint32_t mid_fn = 0xFFFFFFFFu, mid_gm = 0xFFFFFFFFu, mid_in = 0xFFFFFFFFu, mid_sub = 0xFFFFFFFFu;
+    uint32_t tid_ob = 0xFFFFFFFFu, tid_ca = 0xFFFFFFFFu, tid_oa = 0xFFFFFFFFu;
+    int can_refl = 0;
+    if (tid_ea != 0xFFFFFFFFu || sid_ivs != 0xFFFFFFFFu) {
+        sid_zm  = dex_find_str_id(dex, dlen, &dv, "ZoomManager");
+        sid_mzm = dex_find_str_id(dex, dlen, &dv, "mZoomManager");
+        sid_ap  = dex_find_str_id(dex, dlen, &dv, "apply");
+        mid_fn  = dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/Class;", "forName", "LL");
+        mid_gm  = dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/Class;", "getMethod", "LLL");
+        mid_in  = dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/reflect/Method;", "invoke", "LLL");
+        mid_sub = dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/String;", "substring", "LI");
+        tid_ob  = dex_find_type_id(dex, dlen, &dv, "Ljava/lang/Object;");
+        tid_ca  = dex_find_type_id(dex, dlen, &dv, "[Ljava/lang/Class;");
+        tid_oa  = dex_find_type_id(dex, dlen, &dv, "[Ljava/lang/Object;");
+        can_refl = (sid_ap < 0x10000u && mid_fn < 0x10000u && mid_gm < 0x10000u && mid_in < 0x10000u &&
+                    tid_ob < 0x10000u && tid_ca < 0x10000u && tid_oa < 0x10000u &&
+                    (sid_zm < 0x10000u || (sid_mzm < 0x10000u && mid_sub < 0x10000u)));
+    }
+
+    int edits = 0;
+
+    for (uint32_t ci = 0; ci < dv.cls_sz; ci++) {
+        size_t cd_off_pos = (size_t)dv.cls_off + (size_t)ci * 32;
+        if (cd_off_pos + 32 > dlen) break;
+        uint32_t cidx = rd32(dex + cd_off_pos);
+        uint32_t cd_off = rd32(dex + cd_off_pos + 24);
+        if (cd_off == 0 || cd_off >= dlen) continue;
+        size_t p = cd_off;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        for (int pass = 0; pass < 2; pass++) {
+            uint32_t cnt = (pass == 0) ? dm : vm, midx = 0;
+            for (uint32_t k = 0; k < cnt; k++) {
+                midx += read_uleb128(dex, dlen, &p);
+                read_uleb128(dex, dlen, &p);
+                uint32_t coff = read_uleb128(dex, dlen, &p);
+                if (!coff || (size_t)coff + 16 > dlen) continue;
+                uint16_t regs = rd16(dex + coff), ins = rd16(dex + coff + 2);
+                uint16_t outs = rd16(dex + coff + 4), tries = rd16(dex + coff + 6);
+                size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+                if ((size_t)coff + 16 + clen > dlen) continue;
+                uint8_t *code = dex + coff + 16;
+
+                /* Patch A: ExtraAdapter.<init> -> ZoomManager.apply(this) */
+                if (can_refl && cidx == tid_ea && tries == 0 && regs >= 6 && ins >= 1 && (regs - ins) == 1 &&
+                    outs >= 3 && clen >= 80 && code[clen - 2] == 0x0e && code[clen - 1] == 0x00) {
+                    size_t mnl = 0;
+                    const uint8_t *mn = dex_method_name_str(dex, dlen, &dv, midx, &mnl);
+                    if (mn && mnl == 6 && memcmp(mn, "<init>", 6) == 0) {
+                        size_t i = 0;
+                        while (i + 12 <= clen - 2) {
+                            size_t st = dex_insn_step(code, clen, i);
+                            if (!st) break;
+                            if (i + 160 >= clen && st == 6 && code[i] == 0x71 && code[i + 1] == 0x00 &&
+                                code[i + 4] == 0x00 && code[i + 5] == 0x00 &&
+                                code[i + 6] == 0x0a && code[i + 7] == 0x05 &&
+                                (code[i + 8] == 0x38 || code[i + 8] == 0x39) && code[i + 9] == 0x05) {
+                                size_t avail = (clen - 2) - i;
+                                int use_sub = (sid_zm >= 0x10000u);
+                                size_t need = use_sub ? 62u : 54u;
+                                if (avail >= need && !dex_branch_inside(code, clen, i, clen - 2)) {
+                                    size_t w = write_zm_apply_refl(
+                                        code + i, 1, 0, 2, 3, 4, 5,
+                                        (uint16_t)(use_sub ? sid_mzm : sid_zm), use_sub, (uint16_t)mid_sub,
+                                        (uint16_t)mid_fn, (uint16_t)mid_gm, (uint16_t)mid_in,
+                                        (uint16_t)sid_ap, (uint16_t)tid_ob, (uint16_t)tid_ca, (uint16_t)tid_oa);
+                                    memset(code + i + w, 0, avail - w);
+                                    edits++;
+                                    if (out_zm_hooked) *out_zm_hooked = 1;
+                                }
+                                break;
+                            }
+                            i += st;
+                        }
+                    }
+                }
+
+                /* Patch B: UserRecordSetting initVideoSize -> ZoomManager.apply(this) */
+                if (can_refl && sid_ivs != 0xFFFFFFFFu && sid_zm < 0x10000u && tries == 0 && regs >= 10 && outs >= 3) {
+                    size_t p_ivs = 0;
+                    if (dex_code_has_str(code, clen, sid_ivs, &p_ivs) && p_ivs >= 32 && p_ivs + 26 <= clen) {
+                        size_t p_start = p_ivs - 32;
+                        if (code[p_start] == 0x54 && code[p_start + 4] == 0x52 && code[p_start + 8] == 0x52 &&
+                            code[p_start + 12] == 0x71 && code[p_start + 13] == 0x00 &&
+                            code[p_ivs - 4] == 0x39 && rd16(code + p_ivs - 2) == 0x000d) {
+                            /* Locate `move/from16 vX, v20; goto +0x20` right after Log.d */
+                            size_t q = p_ivs;
+                            while (q + 6 <= clen && q < p_ivs + 32) {
+                                size_t st = dex_insn_step(code, clen, q);
+                                if (!st) break;
+                                if (st == 4 && code[q] == 0x02 && code[q + 4] == 0x28 && code[q + 5] == 0x20) {
+                                    size_t p_end = (q + 4) + 0x20u * 2u;
+                                    if (p_end <= clen && p_end >= p_start + 58 &&
+                                        !dex_branch_inside(code, clen, p_start, p_end)) {
+                                        uint8_t mv[4];
+                                        memcpy(mv, code + q, 4);
+                                        size_t w = write_zm_apply_refl(
+                                            code + p_start, 0, 4, 5, 6, 7, 8,
+                                            (uint16_t)sid_zm, 0, 0,
+                                            (uint16_t)mid_fn, (uint16_t)mid_gm, (uint16_t)mid_in,
+                                            (uint16_t)sid_ap, (uint16_t)tid_ob, (uint16_t)tid_ca, (uint16_t)tid_oa);
+                                        memcpy(code + p_start + w, mv, 4);
+                                        w += 4;
+                                        memset(code + p_start + w, 0, (p_end - p_start) - w);
+                                        edits++;
+                                        if (out_zm_hooked) *out_zm_hooked = 1;
+                                    }
+                                    break;
+                                }
+                                q += st;
+                            }
+                        }
+                    }
+                }
+
+                /* Patch C: PaintConditionUtil 30B WYSIWYG 4:3 viewfinder */
+                if (mid_gp < 0x10000u && regs == 16 && dex_meth_shorty_eq(dex, dlen, &dv, midx, "III")) {
+                    size_t p_pcu = 0;
+                    if (dex_code_has_str(code, clen, sid_4x3, 0) &&
+                        dex_code_has_str(code, clen, sid_pcu, &p_pcu) &&
+                        p_pcu >= 20 && p_pcu + 12 <= clen &&
+                        code[p_pcu] == 0x1a && code[p_pcu + 1] == 0x00 &&
+                        code[p_pcu + 4] == 0x71 && code[p_pcu + 5] == 0x30 &&
+                        code[p_pcu + 10] == 0x0f && code[p_pcu + 11] == 0x06 &&
+                        code[p_pcu - 20] == 0x1a && code[p_pcu - 19] == 0x0f &&
+                        !dex_branch_inside(code, clen, p_pcu - 20, p_pcu + 10)) {
+                        const uint8_t pcu_rep[30] = {
+                            0x13, 0x00, 0xa2, 0x00, /* const/16 v0, 162 */
+                            0x32, 0x0e, 0x06, 0x00, /* if-eq v14, v0, +6 */
+                            0x13, 0x00, 0xb4, 0x00, /* const/16 v0, 180 */
+                            0x33, 0x0e, 0x09, 0x00, /* if-ne v14, v0, +9 -> return v6 */
+                            0x71, 0x10, (uint8_t)mid_gp, (uint8_t)(mid_gp >> 8), 0x02, 0x00, /* System.getProperty(v2) */
+                            0x0c, 0x00,             /* move-result-object v0 */
+                            0x38, 0x00, 0x03, 0x00, /* if-eqz v0, +3 -> return v6 */
+                            0x12, 0x06              /* const/4 v6, 0 */
+                        };
+                        memcpy(code + p_pcu - 20, pcu_rep, 30);
+                        edits++;
+                    }
+                }
+
+                /* Patch D: CameraCapabilities.<init> 12B NOP before getAllVendorKeys (OOS16 MIUI gate) */
+                if (mid_gavk != 0xFFFFFFFFu) {
+                    size_t p_gv = 0;
+                    if (dex_code_has_invoke(code, clen, mid_gavk, &p_gv) && p_gv >= 24) {
+                        size_t i = 0;
+                        while (i + 14 <= p_gv) {
+                            size_t st = dex_insn_step(code, clen, i);
+                            if (!st) break;
+                            if (i + 36 >= p_gv && st == 6 && code[i] == 0x71 && code[i + 1] == 0x00 &&
+                                code[i + 4] == 0x00 && code[i + 5] == 0x00 &&
+                                code[i + 6] == 0x0a && code[i + 8] == 0x38 &&
+                                code[i + 9] == code[i + 7] && rd16(code + i + 10) == 0x002a &&
+                                code[i + 12] == 0x62 && code[i + 13] == code[i + 7]) {
+                                memset(code + i, 0, 12);
+                                edits++;
+                                break;
+                            }
+                            i += st;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return edits;
+}
+
 /* ProGuard-independent dynamic DEX patcher (HyperOS 4, Universal Leica & native MiuiCam).
  * Preserves native AlgoUp / LocalParallel while fixing SAT roleId, VideoSAT/PhotoSAT,
  * ZoomManager smoother trampoline, ZoomRatioToggleView AnimatorSet, Garnet quick-zoom buttons,
@@ -2258,6 +2497,8 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
     edits += apply_sat_ois_zoom_fix(dex, dlen);
     /* 16. Unlock Pro RAW Photo & 8-bit Rec.709 Video Log */
     edits += apply_raw_log_patches(dex, dlen, out_smoother_hooked);
+    /* 17. Open Gate 4:3 (Video & Pro Video LOG) */
+    edits += apply_opengate_patches(dex, dlen, out_smoother_hooked);
     return edits;
 }
 
@@ -2437,7 +2678,8 @@ static int cmd_patch_apk(const char *src, const char *dst) {
         int se = apply_sat_uw_ldc_bypass(dex, ze.csz);
         int oe = apply_sat_ois_zoom_fix(dex, ze.csz);
         int re = apply_raw_log_patches(dex, ze.csz, &smoother_hooked);
-        int e = pe + me + se + oe + re;
+        int og = apply_opengate_patches(dex, ze.csz, &smoother_hooked);
+        int e = pe + me + se + oe + re + og;
         if (find_bytes(dex, ze.csz, RULE_BLOB + DEX_A0_TRAMPOLINE_OFF, 20, 0) != (size_t)-1) {
             smoother_hooked = 1;
         }

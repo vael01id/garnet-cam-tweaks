@@ -1,14 +1,27 @@
 import android.animation.ValueAnimator;
+import android.app.Activity;
+import android.content.Context;
+import android.content.ContextWrapper;
+import android.content.SharedPreferences;
+import android.content.res.Resources;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.TonemapCurve;
+import android.media.CamcorderProfile;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+import android.util.Range;
+import android.util.Size;
+import android.view.View;
 import android.view.animation.LinearInterpolator;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
+import java.util.List;
 import java.util.WeakHashMap;
 
 /**
@@ -19,8 +32,15 @@ import java.util.WeakHashMap;
  * via a zero-resize trampoline using existing DEX string/method IDs
  * ("ZoomManager" / "apply"). Fully ProGuard-independent.
  */
-public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener {
-    private static final ZoomManager TICK_LISTENER = new ZoomManager();
+public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, InvocationHandler {
+    private static final int ROLE_TICK = 0;
+    private static final int ROLE_OG_RES = 1;
+    private static final int ROLE_OG_CLICK = 2;
+    private static final int OG_CONFIG_ITEM_ID = 777;
+    private static final String OG_PREFS_NAME = "garnet_cam_tweaks";
+    private static final String OG_PREF_KEY = "open_gate_43";
+    private static final ZoomManager TICK_LISTENER = new ZoomManager(ROLE_TICK);
+    private final int role;
     private static final String TAG = "GarnetZoomSmoother";
     private static final float TAU_MS = 115.0f;                  // responsive ease-out time constant
     private static final float ZOOM_OUT_ALPHA_SCALE = 0.36f;     // ultra-smooth log-zoom deceleration on zoom out
@@ -66,11 +86,59 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener {
     private static Object cachedCompatImpl = null;
     private static Method cachedApplySaturation = null;
 
-    private ZoomManager() {}
+    // Open Gate 4:3 toggle & CamcorderProfile override state
+    private static boolean openGateLoaded = false;
+    private static boolean openGateEnabled = false;
+    private static int cachedOgIconRes = 0;
+    private static Class<?> cachedExtraResCls = null;
+    private static Field cachedResIconFld = null;
+    private static Field cachedResBgFld = null;
+    private static Field cachedResTextIdFld = null;
+    private static Field cachedResDescIdFld = null;
+    private static Field[] cachedResStrFlds = null;
+    private static Field[] cachedResBoolFlds = null;
+    private static Object cachedSampleUpdater = null;
+    private static Method cachedSampleResMethod = null;
+
+    private ZoomManager(int role) {
+        this.role = role;
+    }
 
     @Override
     public void onAnimationUpdate(ValueAnimator animation) {
         onTick();
+    }
+
+    @Override
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+        String name = method.getName();
+        if ("hashCode".equals(name)) return Integer.valueOf(System.identityHashCode(proxy));
+        if ("equals".equals(name)) return Boolean.valueOf(args != null && args.length == 1 && proxy == args[0]);
+        if ("toString".equals(name)) return "GarnetOpenGateProxy@" + role;
+        if (role == ROLE_OG_RES) {
+            return buildOpenGateResource();
+        }
+        if (role == ROLE_OG_CLICK && args != null && args.length >= 1 && args[0] instanceof View) {
+            handleOpenGateClick((View) args[0]);
+        }
+        return null;
+    }
+
+    public static Object apply(Object obj) {
+        if (obj == null) return null;
+        if (obj instanceof CaptureRequest.Builder) {
+            return applyVideoLog((CaptureRequest.Builder) obj);
+        }
+        try {
+            if ("ExtraAdapter".equals(obj.getClass().getSimpleName())) {
+                injectOpenGateMenuItem(obj);
+            } else {
+                applyOpenGateProfile(obj);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "apply(1) error", t);
+        }
+        return null;
     }
 
     /**
@@ -81,6 +149,9 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener {
      *         or null to fall through to the original Lt5/f;.a0 implementation.
      */
     public static Object apply(Object zm, Object ratioObj, Object modeObj) {
+        if (!openGateLoaded) {
+            ensureOpenGatePref(null);
+        }
         if (zm instanceof CaptureRequest.Builder) {
             return applyVideoLog((CaptureRequest.Builder) zm);
         }
@@ -383,9 +454,16 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener {
         }
     }
 
-    /** Injects 8-bit Rec.709 Video Log tone curve in Pro Video when LOG toggle is ON. */
+    /** Injects 8-bit Rec.709 Video Log tone curve in Pro Video when LOG toggle is ON,
+     *  and locks fixed 30fps AE target range when Open Gate 4:3 is active. */
     private static Object applyVideoLog(CaptureRequest.Builder builder) {
         try {
+            ensureOpenGatePref(null);
+            int curMode = getCurrentMode();
+            if (openGateEnabled && (curMode == 162 || curMode == 180)) {
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                        Range.create(Integer.valueOf(30), Integer.valueOf(30)));
+            }
             boolean active = isProVideoLogEnabled();
             if (lastLoggedVideoLog == null || lastLoggedVideoLog.booleanValue() != active) {
                 lastLoggedVideoLog = Boolean.valueOf(active);
@@ -558,5 +636,527 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener {
         c = new TonemapCurve(pts, pts, pts);
         cachedLogCurve = c;
         return c;
+    }
+
+    private static int getCurrentMode() {
+        try {
+            if (!ensureDataGlobal()) return 0;
+            Object m = cachedGlobalGetInt.invoke(
+                    cachedDataGlobal, "pref_camera_mode_key_intent_0", Integer.valueOf(0));
+            return (m instanceof Integer) ? ((Integer) m).intValue() : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static Context resolveAppContext(Context hint) {
+        if (hint != null) return hint.getApplicationContext();
+        try {
+            ClassLoader cl = ZoomManager.class.getClassLoader();
+            Class<?> g = Class.forName("com.xiaomi.camera.basic.Global", false, cl);
+            Object c = g.getMethod("getContext").invoke(null);
+            if (c instanceof Context) return ((Context) c).getApplicationContext();
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void syncOpenGateProp() {
+        try {
+            if (openGateEnabled) {
+                System.setProperty("4x3", "1");
+            } else {
+                System.clearProperty("4x3");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void ensureOpenGatePref(Context hint) {
+        if (openGateLoaded) return;
+        Context ctx = resolveAppContext(hint);
+        if (ctx == null) return;
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences(OG_PREFS_NAME, Context.MODE_PRIVATE);
+            openGateEnabled = sp.getBoolean(OG_PREF_KEY, false);
+            openGateLoaded = true;
+            syncOpenGateProp();
+            Log.i(TAG, "OpenGate pref loaded: " + openGateEnabled);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void injectOpenGateMenuItem(Object adapter) {
+        int mode = getCurrentMode();
+        if (mode != 162 && mode != 180) return;
+
+        Context ctx = null;
+        List<Object> list = null;
+        for (Class<?> c = adapter.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                f.setAccessible(true);
+                try {
+                    Object v = f.get(adapter);
+                    if (ctx == null && v instanceof Context) {
+                        ctx = (Context) v;
+                    } else if (list == null && v instanceof List) {
+                        List<?> cand = (List<?>) v;
+                        if (!cand.isEmpty()) list = (List<Object>) cand;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (ctx == null || list == null || list.isEmpty()) return;
+        ensureOpenGatePref(ctx);
+
+        Class<?> itemCls = list.get(0).getClass();
+        Field cfgFld = null;
+        Field gravFld = null;
+        Field clickFld = null;
+        Field extraResFld = null;
+        Method extraResMethod = null;
+        Object sampleItem = null;
+        Object sampleUpdater = null;
+
+        // Discover fields on TopConfigItem (Lq2/e;) by type & runtime values
+        for (Field f : itemCls.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())) continue;
+            f.setAccessible(true);
+            Class<?> ft = f.getType();
+            if (ft == View.OnClickListener.class) {
+                clickFld = f;
+            } else if (ft.isInterface() && ft.getDeclaredMethods().length == 1) {
+                Method m = ft.getDeclaredMethods()[0];
+                Class<?>[] pt = m.getParameterTypes();
+                Class<?> rt = m.getReturnType();
+                if (pt.length == 1 && pt[0] == int.class && rt != void.class && !rt.isPrimitive()) {
+                    // Distinguish ExtraResourceUpdater (Lq2/a;: no array fields) from TopResourceUpdater (Lq2/f;: has int[]/String[])
+                    boolean hasArr = false;
+                    int strCnt = 0;
+                    for (Field rf : rt.getDeclaredFields()) {
+                        if (Modifier.isStatic(rf.getModifiers())) continue;
+                        if (rf.getType().isArray()) hasArr = true;
+                        if (rf.getType() == String.class) strCnt++;
+                    }
+                    if (!hasArr && strCnt >= 2) {
+                        extraResFld = f;
+                        extraResMethod = m;
+                    }
+                }
+            }
+        }
+        if (extraResFld == null || clickFld == null) return;
+
+        // Find configItem int field (holds known IDs like 251/225/194/214/260) & check main menu / no duplicate
+        boolean isMainMenu = false;
+        for (Field f : itemCls.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers()) || f.getType() != int.class) continue;
+            f.setAccessible(true);
+            int hits = 0;
+            for (Object it : list) {
+                try {
+                    int val = f.getInt(it);
+                    if (val == OG_CONFIG_ITEM_ID) return; // already injected
+                    if (val == 251 || val == 225 || val == 194 || val == 214 || val == 206
+                            || val == 217 || val == 218 || val == 260 || val == 175 || val == 193) {
+                        hits++;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (hits > 0 && cfgFld == null) {
+                cfgFld = f;
+                isMainMenu = true;
+            } else if (gravFld == null && f != cfgFld) {
+                gravFld = f;
+            }
+        }
+        if (!isMainMenu || cfgFld == null) return;
+
+        // Find a visible sample item (drawable res > 0x7f000000) to probe ExtraResource (Lq2/a;) fields accurately
+        Object sampleResObj = null;
+        for (Object it : list) {
+            try {
+                Object up = extraResFld.get(it);
+                if (up == null) continue;
+                extraResMethod.setAccessible(true);
+                Object sr = extraResMethod.invoke(up, Integer.valueOf(mode));
+                if (sr == null) continue;
+                boolean hasDrawable = false;
+                for (Field rf : sr.getClass().getDeclaredFields()) {
+                    if (rf.getType() == int.class && !Modifier.isStatic(rf.getModifiers())) {
+                        rf.setAccessible(true);
+                        int rv = rf.getInt(sr);
+                        if (rv > 0x7f000000) {
+                            try {
+                                if ("drawable".equals(ctx.getResources().getResourceTypeName(rv))) {
+                                    hasDrawable = true;
+                                    break;
+                                }
+                            } catch (Throwable ignored2) {
+                            }
+                        }
+                    }
+                }
+                if (hasDrawable) {
+                    sampleItem = it;
+                    sampleUpdater = up;
+                    sampleResObj = sr;
+                    break;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (sampleItem == null || sampleResObj == null) return;
+        cachedSampleUpdater = sampleUpdater;
+        cachedSampleResMethod = extraResMethod;
+
+        // Probe ExtraResource (Lq2/a;) fields live once
+        if (cachedExtraResCls == null) {
+            try {
+                probeExtraResClass(sampleResObj, ctx);
+            } catch (Throwable t) {
+                Log.e(TAG, "probeExtraResClass error", t);
+            }
+        }
+        if (cachedExtraResCls == null) return;
+
+        // Resolve 4:3 drawable icon once
+        if (cachedOgIconRes == 0) {
+            Resources r = ctx.getResources();
+            String pkg = ctx.getPackageName();
+            String[] names = {
+                    "ic_top_bar_aspect_ratio_3_4",
+                    "ic_config_extra_ratio_3_4",
+                    "ic_config_3_4",
+                    "ic_cinematic_aspect_ratio_off",
+                    "ic_cinematic_aspect_ratio_on",
+                    "ic_vector_config_ratio_3_4"
+            };
+            for (String n : names) {
+                int id = r.getIdentifier(n, "drawable", pkg);
+                if (id != 0) {
+                    cachedOgIconRes = id;
+                    Log.i(TAG, "OpenGate icon resolved: " + n + " = 0x" + Integer.toHexString(id));
+                    break;
+                }
+            }
+            if (cachedOgIconRes == 0 && cachedResIconFld != null) {
+                try {
+                    cachedOgIconRes = cachedResIconFld.getInt(sampleResObj);
+                    Log.i(TAG, "OpenGate icon fallback sample = 0x" + Integer.toHexString(cachedOgIconRes));
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        // Construct new TopConfigItem (Lq2/e;)
+        Object ogItem = null;
+        try {
+            Constructor<?> ctor = itemCls.getDeclaredConstructor();
+            ctor.setAccessible(true);
+            ogItem = ctor.newInstance();
+        } catch (Throwable ignored) {
+            try {
+                for (Class<?> inner : itemCls.getDeclaredClasses()) {
+                    try {
+                        Constructor<?> bc = inner.getDeclaredConstructor();
+                        bc.setAccessible(true);
+                        Object b = bc.newInstance();
+                        for (Method bm : inner.getDeclaredMethods()) {
+                            if (bm.getParameterTypes().length == 0 && bm.getReturnType() == itemCls) {
+                                bm.setAccessible(true);
+                                ogItem = bm.invoke(b);
+                                break;
+                            }
+                        }
+                        if (ogItem != null) break;
+                    } catch (Throwable ignored2) {
+                    }
+                }
+            } catch (Throwable ignored3) {
+            }
+        }
+        if (ogItem == null) return;
+
+        try {
+            ClassLoader cl = itemCls.getClassLoader();
+            Object resProxy = Proxy.newProxyInstance(
+                    cl, new Class<?>[]{extraResFld.getType()}, new ZoomManager(ROLE_OG_RES));
+            Object clickProxy = Proxy.newProxyInstance(
+                    cl, new Class<?>[]{View.OnClickListener.class}, new ZoomManager(ROLE_OG_CLICK));
+
+            for (Field f : itemCls.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                f.setAccessible(true);
+                if (f.equals(cfgFld)) {
+                    f.setInt(ogItem, OG_CONFIG_ITEM_ID);
+                } else if (f.equals(gravFld)) {
+                    f.setInt(ogItem, f.getInt(sampleItem));
+                } else if (f.equals(extraResFld)) {
+                    f.set(ogItem, resProxy);
+                } else if (f.equals(clickFld)) {
+                    f.set(ogItem, clickProxy);
+                } else if (f.getType() == boolean.class) {
+                    f.setBoolean(ogItem, true);
+                } else if (f.getType() == int.class) {
+                    f.setInt(ogItem, 0);
+                } else {
+                    f.set(ogItem, null);
+                }
+            }
+            list.add(0, ogItem);
+            Log.i(TAG, "OpenGate menu button injected (mode=" + mode + ", on=" + openGateEnabled + ")");
+        } catch (Throwable t) {
+            Log.e(TAG, "injectOpenGateMenuItem build error", t);
+        }
+    }
+
+    private static void probeExtraResClass(Object sampleRes, Context ctx) {
+        Class<?> cls = sampleRes.getClass();
+        Resources r = ctx.getResources();
+        Field iconF = null, textIdF = null, descIdF = null, bgF = null;
+        java.util.ArrayList<Field> strs = new java.util.ArrayList<Field>();
+        java.util.ArrayList<Field> bools = new java.util.ArrayList<Field>();
+        java.util.ArrayList<Field> ints = new java.util.ArrayList<Field>();
+
+        for (Field f : cls.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())) continue;
+            f.setAccessible(true);
+            Class<?> ft = f.getType();
+            if (ft == int.class) {
+                ints.add(f);
+                try {
+                    int v = f.getInt(sampleRes);
+                    if (v > 0x7f000000) {
+                        String tn = r.getResourceTypeName(v);
+                        if ("drawable".equals(tn) && iconF == null) iconF = f;
+                        else if ("string".equals(tn) && textIdF == null) textIdF = f;
+                    } else if (v == -1 && descIdF == null) {
+                        descIdF = f;
+                    } else if (v == 0 && bgF == null) {
+                        bgF = f;
+                    }
+                } catch (Throwable ignored) {
+                }
+            } else if (ft == String.class) {
+                strs.add(f);
+            } else if (ft == boolean.class) {
+                bools.add(f);
+            }
+        }
+        // Sort fields by name without Comparator inner class (keep class_defs_size == 1)
+        sortFieldsByName(ints);
+        sortFieldsByName(bools);
+        // Fallback by canonical field order (a=icon, b=bg, c=textId, d=descId)
+        if (iconF == null && ints.size() > 0) iconF = ints.get(0);
+        if (bgF == null && ints.size() > 1) bgF = ints.get(1);
+        if (textIdF == null && ints.size() > 2) textIdF = ints.get(2);
+        if (descIdF == null && ints.size() > 3) descIdF = ints.get(3);
+
+        cachedResIconFld = iconF;
+        cachedResBgFld = bgF;
+        cachedResTextIdFld = textIdF;
+        cachedResDescIdFld = descIdF;
+        cachedResStrFlds = strs.toArray(new Field[0]);
+        cachedResBoolFlds = bools.toArray(new Field[0]);
+        cachedExtraResCls = cls;
+        Log.i(TAG, "probeExtraRes: icon=" + (iconF != null ? iconF.getName() : "?")
+                + " bg=" + (bgF != null ? bgF.getName() : "?")
+                + " textId=" + (textIdF != null ? textIdF.getName() : "?")
+                + " descId=" + (descIdF != null ? descIdF.getName() : "?")
+                + " bools=" + bools.size());
+    }
+
+    private static void sortFieldsByName(java.util.ArrayList<Field> list) {
+        for (int i = 1; i < list.size(); i++) {
+            Field key = list.get(i);
+            int j = i - 1;
+            while (j >= 0 && list.get(j).getName().compareTo(key.getName()) > 0) {
+                list.set(j + 1, list.get(j));
+                j--;
+            }
+            list.set(j + 1, key);
+        }
+    }
+
+    private static Object newBlankInstance(Class<?> cls) {
+        try {
+            Constructor<?>[] ctors = cls.getDeclaredConstructors();
+            Constructor<?> best = null;
+            for (Constructor<?> c : ctors) {
+                if (best == null || c.getParameterTypes().length < best.getParameterTypes().length) {
+                    best = c;
+                }
+            }
+            if (best == null) return null;
+            best.setAccessible(true);
+            Class<?>[] pt = best.getParameterTypes();
+            Object[] args = new Object[pt.length];
+            for (int i = 0; i < pt.length; i++) {
+                Class<?> t = pt[i];
+                if (t == boolean.class) args[i] = Boolean.FALSE;
+                else if (t == int.class) args[i] = Integer.valueOf(0);
+                else if (t == long.class) args[i] = Long.valueOf(0L);
+                else if (t == float.class) args[i] = Float.valueOf(0.0f);
+                else if (t == double.class) args[i] = Double.valueOf(0.0);
+                else if (t == byte.class) args[i] = Byte.valueOf((byte) 0);
+                else if (t == short.class) args[i] = Short.valueOf((short) 0);
+                else if (t == char.class) args[i] = Character.valueOf('\0');
+                else args[i] = null;
+            }
+            return best.newInstance(args);
+        } catch (Throwable t) {
+            try {
+                Class<?> uc = Class.forName("sun.misc.Unsafe");
+                Field f = uc.getDeclaredField("theUnsafe");
+                f.setAccessible(true);
+                Object u = f.get(null);
+                return uc.getMethod("allocateInstance", Class.class).invoke(u, cls);
+            } catch (Throwable t2) {
+                Log.e(TAG, "newBlankInstance failed for " + cls.getName(), t2);
+                return null;
+            }
+        }
+    }
+
+    private static Object buildOpenGateResource() {
+        try {
+            Class<?> cls = cachedExtraResCls;
+            if (cls == null) return null;
+            Object res = null;
+            if (cachedSampleUpdater != null && cachedSampleResMethod != null) {
+                try {
+                    res = cachedSampleResMethod.invoke(cachedSampleUpdater, Integer.valueOf(getCurrentMode()));
+                } catch (Throwable ignored) {
+                }
+            }
+            if (res == null) res = newBlankInstance(cls);
+            if (res == null) return null;
+            // Clear any non-primitive/non-String field (e.g. ComponentData i)
+            for (Field f : cls.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                Class<?> ft = f.getType();
+                if (!ft.isPrimitive() && ft != String.class) {
+                    f.setAccessible(true);
+                    f.set(res, null);
+                }
+            }
+            if (cachedResIconFld != null) cachedResIconFld.setInt(res, cachedOgIconRes);
+            if (cachedResBgFld != null) cachedResBgFld.setInt(res, 0);
+            if (cachedResTextIdFld != null) cachedResTextIdFld.setInt(res, -1);
+            if (cachedResDescIdFld != null) cachedResDescIdFld.setInt(res, -1);
+            if (cachedResStrFlds != null) {
+                for (Field sf : cachedResStrFlds) {
+                    sf.set(res, "Open Gate");
+                }
+            }
+            if (cachedResBoolFlds != null) {
+                // Canonical Lq2/a; booleans: [0]=g(isActivated), [1]=h(isEnable/showText), [2]=j(isDisable)
+                if (cachedResBoolFlds.length > 0) cachedResBoolFlds[0].setBoolean(res, openGateEnabled);
+                if (cachedResBoolFlds.length > 1) cachedResBoolFlds[1].setBoolean(res, true);
+                if (cachedResBoolFlds.length > 2) cachedResBoolFlds[2].setBoolean(res, false);
+            }
+            return res;
+        } catch (Throwable t) {
+            Log.e(TAG, "buildOpenGateResource error", t);
+            return null;
+        }
+    }
+
+    private static void handleOpenGateClick(View v) {
+        try {
+            Context ctx = v.getContext();
+            openGateEnabled = !openGateEnabled;
+            openGateLoaded = true;
+            syncOpenGateProp();
+            Context app = resolveAppContext(ctx);
+            if (app != null) {
+                app.getSharedPreferences(OG_PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit().putBoolean(OG_PREF_KEY, openGateEnabled).apply();
+            }
+            int mode = getCurrentMode();
+            if (mode != 162 && mode != 180) mode = 162;
+            Log.i(TAG, "OpenGate clicked -> " + openGateEnabled + " (mode=" + mode + ")");
+
+            // Unwrap Activity (com.android.camera.Camera) and reload module via StartControl
+            Activity act = null;
+            Context cur = ctx;
+            while (cur instanceof ContextWrapper) {
+                if (cur instanceof Activity) {
+                    act = (Activity) cur;
+                    break;
+                }
+                cur = ((ContextWrapper) cur).getBaseContext();
+            }
+            if (act == null) return;
+
+            ClassLoader cl = act.getClass().getClassLoader();
+            Class<?> scCls = Class.forName(
+                    "com.android.camera.module.loader.base.StartControl", false, cl);
+            Object sc = scCls.getMethod("create", int.class).invoke(null, Integer.valueOf(mode));
+            sc = scCls.getMethod("setViewConfigType", int.class).invoke(sc, Integer.valueOf(2));
+            sc = scCls.getMethod("setResetType", int.class).invoke(sc, Integer.valueOf(64));
+            sc = scCls.getMethod("setNeedBlurAnimation", boolean.class).invoke(sc, Boolean.TRUE);
+
+            for (Method m : act.getClass().getMethods()) {
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt.length == 1 && pt[0] == scCls && m.getReturnType() == void.class) {
+                    m.setAccessible(true);
+                    m.invoke(act, sc);
+                    Log.i(TAG, "OpenGate triggered reload via " + act.getClass().getSimpleName() + "." + m.getName());
+                    return;
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "handleOpenGateClick error", t);
+        }
+    }
+
+    private static void applyOpenGateProfile(Object userRecordSetting) {
+        ensureOpenGatePref(null);
+        Field profFld = null;
+        Field sizeFld = null;
+        Field rangeFld = null;
+        for (Field f : userRecordSetting.getClass().getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())) continue;
+            if (f.getType() == CamcorderProfile.class && profFld == null) {
+                f.setAccessible(true);
+                profFld = f;
+            } else if (f.getType() == Size.class && sizeFld == null) {
+                f.setAccessible(true);
+                sizeFld = f;
+            } else if (f.getType() == Range.class && rangeFld == null) {
+                f.setAccessible(true);
+                rangeFld = f;
+            }
+        }
+        if (profFld == null) return;
+        try {
+            CamcorderProfile p = (CamcorderProfile) profFld.get(userRecordSetting);
+            if (p == null) return;
+            int mode = getCurrentMode();
+            if (openGateEnabled && (mode == 162 || mode == 180)) {
+                // Native 8.08MP 4:3 Open Gate (matches 4K pixel count, passes Venus HW AVC/HEVC & HAL stream map)
+                p.videoFrameWidth = 3280;
+                p.videoFrameHeight = 2464;
+                p.videoFrameRate = 30;
+                if (p.videoBitRate < 78000000) {
+                    p.videoBitRate = 78000000;
+                }
+                if (rangeFld != null) {
+                    rangeFld.set(userRecordSetting, Range.create(Integer.valueOf(30), Integer.valueOf(30)));
+                }
+                Log.i(TAG, "OpenGate 4:3 active (mode=" + mode + " 3280x2464@30fps br=" + p.videoBitRate + ")");
+            }
+            if (sizeFld != null) {
+                sizeFld.set(userRecordSetting, new Size(p.videoFrameWidth, p.videoFrameHeight));
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "applyOpenGateProfile error", t);
+        }
     }
 }

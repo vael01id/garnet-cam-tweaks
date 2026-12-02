@@ -35,7 +35,7 @@ def main():
                     data = data.replace(b"\r\n", b"\n")
                 zi = zipfile.ZipInfo(rel)
                 zi.compress_type = zipfile.ZIP_STORED if fn.endswith(".gz") else zipfile.ZIP_DEFLATED
-                is_exec = rel.endswith(".sh") or fn in EXEC_NAMES or rel.startswith("bin/")
+                is_exec = rel.endswith(".sh") or fn in EXEC_NAMES
                 zi.external_attr = (0o755 if is_exec else 0o644) << 16
                 zf.writestr(zi, data)
 

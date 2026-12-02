@@ -12,7 +12,7 @@ while [ "$(getprop sys.boot_completed)" != "1" ]; do
 done
 sleep 3
 
-echo "=== Garnet Cam Tweaks v1.9.1 post-boot ($(date 2>/dev/null || true)) ===" >> "$LOG"
+echo "=== Garnet Cam Tweaks v2.0.0 post-boot ($(date 2>/dev/null || true)) ===" >> "$LOG"
 chmod 0755 "$PATCHER" 2>/dev/null || true
 
 RESETPROP="$(command -v resetprop 2>/dev/null || true)"
@@ -71,7 +71,7 @@ ensure_cam_prop persist.camera.privapp.list        "$PRIV_FALLBACK"
 ensure_cam_prop vendor.camera.aux.packagelist      "$AUX_FALLBACK"
 
 # 2. Ensure vendor files are cleanly patched from current stock & bind-mount post-boot
-mkdir -p "$MODDIR/patched_vendor/etc/camera" "$MODDIR/patched_vendor/lib64/hw" "$MODDIR/patched_vendor/lib64/camera" 2>/dev/null || true
+mkdir -p "$MODDIR/patched_vendor/etc/camera" "$MODDIR/patched_vendor/lib64/hw" "$MODDIR/patched_vendor/lib64/camera/components" 2>/dev/null || true
 
 apply_vendor_file() {
   local MODE="$1" KIND="$2" REL="$3"
