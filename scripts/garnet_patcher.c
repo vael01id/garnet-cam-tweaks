@@ -1089,17 +1089,17 @@ typedef struct {
 } TunedWbSpec;
 
 static const TunedWbSpec TUNED_WB_SPECS[] = {
-    /* OV64B40 Main Cam: neutral WB + vivid 1.05x Rec.709 flagship CCM (row sum 1.0000, zero washed-out pale tones) */
+    /* OV64B40 Main Cam: neutral WB + natural 0.90x Rec.709 CCM (row sum 1.0000; tames oversampled 4:3 outdoor neon greens) */
     { "wide",  4, 150, 1.25, 0.75, 0, 0.996, 0.996, {
-        +1.0394, -0.0358, -0.0036,
-        -0.0106, +1.0142, -0.0036,
-        -0.0106, -0.0358, +1.0464
+        +0.9213, +0.0715, +0.0072,
+        +0.0213, +0.9715, +0.0072,
+        +0.0213, +0.0715, +0.9072
     }},
-    /* IMX355 UltraWide Global: matched WB + 1.04x Rec.709 vibrancy & R/G skin-hue alignment to Main Cam */
+    /* IMX355 UltraWide Global: matched WB + natural 0.88x Rec.709 CCM & R/G skin-hue alignment to Main Cam */
     { "ultra", 1, 200, 1.15, 0.80, 1, 1.015, 0.975, {
-        +1.0865, -0.0836, -0.0029,
-        -0.0245, +1.0274, -0.0029,
-        -0.0085, -0.0286, +1.0371
+        +0.9520, +0.0393, +0.0087,
+        +0.0120, +0.9793, +0.0087,
+        +0.0256, +0.0858, +0.8886
     }},
 };
 

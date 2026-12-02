@@ -1,6 +1,6 @@
 id=garnet_oos16_uw_fix
 name=Garnet Cam Tweaks
-version=v2.1.0
-versionCode=2100
+version=v2.1.1
+versionCode=2101
 author=Vael
 description=Universal camera tweaks for garnet (OOS16, HyperOS, AOSP): 3.3K Open Gate 4:3 (24/30fps), full 4:3 sensor readout for 16:9 Video (richer color & sharp clean NR), optional 24fps Cinema Cadence (1080p24 & 4K24, 30fps default), smart SDR vs Canon Log bitrate split, UW low-light Chroma NR, native lens switching, symmetric smooth zoom, zoomed OIS fix, Pro 10-bit RAW, OOS16 Pro/Flash fix, calibrated colors & full 0.6x LDC.
