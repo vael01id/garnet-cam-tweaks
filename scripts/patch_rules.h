@@ -294,8 +294,6 @@ static const PatRule DEX_PAT_RULES[] = {
     {1337,  16,  0, 1353,   8}, /* Lw5/e;->V (default Photo sharpness 1 -> 0 anti-oversharpen; Video stays unforced) */
     {1395,  20,  8,  372,   4}, /* Lw5/E;->H0 (bypass B0 check so applyUltraWideLDC sends level=1) */
     {1415,  20,  8,  372,   4}, /* BaseModule;->updateUltraWideLDC (bypass B0 check for SAT UW LDC) */
-    {1435,  24,  4, 1459, 196}, /* video/z;->k (H.264 Video Log bitrate: 720p->25M, 1080p->42M, 4K->78M) */
-    {2163,  22, 14, 2185, 102}, /* video/I;->a (HEVC Video Log bitrate: 720p->19M, 1080p->33M, 4K->63M) */
     {1707,  24, 14,  145,   4}, /* ZoomRatioToggleView;->b (neutralize AnimatorSet.setDuration 400L -> 0L) */
     {1731,  90,  0, 1821,  90}, /* Lt5/f;.a0(FI)Z (Klee-style ZoomManager.apply smoother trampoline) */
     {2287,  28, 12, 2315,   4}, /* Lw5/v0;->o (TEMPLATE_PREVIEW fixes OOS16 black Pro/Flash JPG & TFE0 ROI=0) */

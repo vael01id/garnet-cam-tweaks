@@ -1656,22 +1656,140 @@ static int dex_branch_inside(const uint8_t *code, size_t clen, size_t lo, size_t
     return 0;
 }
 
-static void write_bitrate_mapper(uint8_t *dst, uint8_t r, uint8_t t,
-                                 uint32_t b720, uint32_t b1080, uint32_t b4k) {
-    uint8_t rt = (uint8_t)(((t & 0xfu) << 4) | (r & 0xfu));
-    dst[0]  = 0x14; dst[1]  = t;  wr32(dst + 2,  8000000u);
-    dst[6]  = 0x34; dst[7]  = rt; wr16(dst + 8,  28);
-    dst[10] = 0x14; dst[11] = t;  wr32(dst + 12, 15000000u);
-    dst[16] = 0x35; dst[17] = rt; wr16(dst + 18, 6);
-    dst[20] = 0x14; dst[21] = r;  wr32(dst + 22, b720);
-    dst[26] = 0x28; dst[27] = 18;
-    dst[28] = 0x14; dst[29] = t;  wr32(dst + 30, 28000000u);
-    dst[34] = 0x35; dst[35] = rt; wr16(dst + 36, 6);
-    dst[38] = 0x14; dst[39] = r;  wr32(dst + 40, b1080);
-    dst[44] = 0x28; dst[45] = 9;
-    dst[46] = 0x14; dst[47] = t;  wr32(dst + 48, 60000000u);
-    dst[52] = 0x35; dst[53] = rt; wr16(dst + 54, 5);
-    dst[56] = 0x14; dst[57] = r;  wr32(dst + 58, b4k);
+/* Universal Smart Bitrate passthrough (H.264/HEVC -> ZoomManager SDR vs LOG split)
+ * + Optional 24fps Cinema Cadence unlock (1080p24 & 4K24; 30fps stays default). */
+static int apply_bitrate_and_24fps_patches(uint8_t *dex, size_t dlen) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+    uint32_t sid_h264 = dex_find_str_id(dex, dlen, &dv, "setupRecorder: H264 bitrate = ");
+    uint32_t sid_hevc = dex_find_str_id(dex, dlen, &dv, "HEVC: no pre-defined bitrate for ");
+    uint32_t sid_4k24 = dex_find_str_id(dex, dlen, &dv, "support4K24Fps.support is null");
+    uint32_t sid_ccvq = dex_find_str_id(dex, dlen, &dv, "ComponentConfigVideoQuality");
+    if (sid_h264 == 0xFFFFFFFFu && sid_hevc == 0xFFFFFFFFu &&
+        sid_4k24 == 0xFFFFFFFFu && sid_ccvq == 0xFFFFFFFFu) return 0;
+
+    int edits = 0;
+    for (uint32_t ci = 0; ci < dv.cls_sz; ci++) {
+        size_t co = (size_t)dv.cls_off + (size_t)ci * 32;
+        if (co + 32 > dlen) break;
+        uint32_t cdata = rd32(dex + co + 24);
+        if (!cdata) continue;
+        size_t p = cdata;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        for (int grp = 0; grp < 2; grp++) {
+            uint32_t cnt = (grp == 0) ? dm : vm;
+            for (uint32_t k = 0; k < cnt; k++) {
+                read_uleb128(dex, dlen, &p);
+                read_uleb128(dex, dlen, &p);
+                uint32_t coff = read_uleb128(dex, dlen, &p);
+                if (!coff || (size_t)coff + 16 > dlen) continue;
+                uint16_t regs  = rd16(dex + coff + 0);
+                uint16_t tries = rd16(dex + coff + 6);
+                size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+                if ((size_t)coff + 16 + clen > dlen) continue;
+                uint8_t *code = dex + coff + 16;
+
+                /* A. H.264 bitrate passthrough: use CamcorderProfile.videoBitRate set by ZoomManager */
+                size_t hpos = 0;
+                if (tries == 0 && sid_h264 != 0xFFFFFFFFu && clen >= 1024 &&
+                    dex_code_has_str(code, clen, sid_h264, &hpos) && hpos >= 80 &&
+                    code[hpos - 4] == 0x02 && code[hpos - 3] == 0x02 && code[hpos - 1] == 0x00) {
+                    uint8_t vsrc = code[hpos - 2];
+                    size_t lo = (hpos > 240) ? (hpos - 240) : 0, start = 0;
+                    for (size_t j = hpos - 64; j >= lo; j -= 2) {
+                        if (code[j] == 0x02 && code[j + 1] == vsrc && code[j + 2] == 0x02 && code[j + 3] == 0x00 &&
+                            code[j + 4] == 0x62 && code[j + 5] == 0x02) {
+                            start = j + 4; break;
+                        }
+                        if (j < lo + 2) break;
+                    }
+                    if (start && hpos > start && (hpos - start) >= 4 && (hpos - start) <= 240) {
+                        size_t span = hpos - start;
+                        code[start] = 0x02; code[start + 1] = 0x02; code[start + 2] = vsrc; code[start + 3] = 0x00;
+                        memset(code + start + 4, 0, span - 4);
+                        edits++;
+                    }
+                }
+
+                /* B. HEVC bitrate passthrough: return profile.videoBitRate set by ZoomManager */
+                if (tries == 0 && regs >= 2 && sid_hevc != 0xFFFFFFFFu && clen >= 96 && clen <= 600 &&
+                    dex_code_has_str(code, clen, sid_hevc, 0)) {
+                    uint8_t ret_op = code[clen - 2], r = code[clen - 1];
+                    uint8_t rr = (uint8_t)((r << 4) | r);
+                    if (ret_op == 0x0f && r < 16) {
+                        for (size_t pos = 0; pos + 6 < clen - 2; ) {
+                            size_t st = dex_insn_step(code, clen, pos);
+                            if (st == 0 || pos + st > clen) break;
+                            if (code[pos] == 0x52 && code[pos + 1] == rr &&
+                                code[pos + 4] == 0x28 &&
+                                ((int32_t)pos + 4 + (int32_t)(int8_t)code[pos + 5] * 2) == (int32_t)(clen - 2)) {
+                                uint8_t fid0 = code[pos + 2], fid1 = code[pos + 3];
+                                code[0] = 0x52; code[1] = rr; code[2] = fid0; code[3] = fid1;
+                                code[4] = 0x0f; code[5] = r;
+                                memset(code + 6, 0, clen - 6);
+                                edits++;
+                                break;
+                            }
+                            pos += st;
+                        }
+                    }
+                }
+
+                /* C. Optional 4K 24fps unlock in CameraCapabilities (support4K24Fps -> true; 30fps stays default) */
+                if (tries == 0 && sid_4k24 != 0xFFFFFFFFu && clen >= 300 && clen <= 1024 &&
+                    code[clen - 2] == 0x0f && code[clen - 1] == 0x09 &&
+                    dex_code_has_str(code, clen, sid_4k24, 0)) {
+                    static const uint8_t sig_4k24[4] = {0x13, 0x02, 0x00, 0x08};
+                    for (size_t pos = 0; pos + 20 < clen; ) {
+                        size_t q = find_bytes(code, clen, sig_4k24, 4, pos);
+                        if (q == (size_t)-1 || q + 20 > clen) break;
+                        pos = q + 2;
+                        if (code[q + 4] == 0x33 && code[q + 5] == 0x29 &&
+                            code[q + 8] == 0x33 && code[q + 9] == 0x5a &&
+                            code[q + 12] == 0x54 && code[q + 13] == 0xb9 &&
+                            code[q + 16] == 0x39 && code[q + 17] == 0x09) {
+                            size_t b4 = q + 12;
+                            int32_t rel = ((int32_t)(clen - 2) - (int32_t)(b4 + 2)) / 2;
+                            if (rel > 0 && rel < 32767) {
+                                code[b4] = 0x12; code[b4 + 1] = 0x19;       /* const/4 v9, 1 */
+                                code[b4 + 2] = 0x29; code[b4 + 3] = 0x00;   /* goto/16 return v9 */
+                                wr16(code + b4 + 4, (uint16_t)(int16_t)rel);
+                                code[b4 + 6] = 0x00; code[b4 + 7] = 0x00;   /* nop */
+                                edits++;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                /* D. Optional 1080p 24fps (0x618) unlock in ComponentConfigVideoQuality (30fps stays default) */
+                if (tries == 0 && sid_ccvq != 0xFFFFFFFFu && clen >= 500 && clen <= 2000) {
+                    static const uint8_t sig_618[8] = {0x13, 0x04, 0x18, 0x06, 0x33, 0x43, 0xee, 0xff};
+                    size_t q = find_bytes(code, clen, sig_618, 8, 0);
+                    if (q != (size_t)-1 && q >= 46 && q + 32 <= clen) {
+                        size_t b = q - 46;
+                        if (code[b] == 0x39 && code[b + 1] == 0x0a && rd16(code + b + 2) == 0x0003 &&
+                            code[b + 4] == 0x28 && code[b + 5] == 0x20 &&
+                            code[b + 68] == 0x13 && code[b + 69] == 0x00 && rd16(code + b + 70) == 0x061e &&
+                            code[b + 72] == 0x71 && code[b + 73] == 0x30 &&
+                            code[b + 76] == 0x90 && code[b + 77] == 0x0a) {
+                            uint16_t mid_j = rd16(code + b + 74);
+                            /* Replace v10.contains(0x618) loop with standard j(0x618, v9, v10) check */
+                            code[b + 0]  = 0x13; code[b + 1]  = 0x04; wr16(code + b + 2, 0x0618u);
+                            code[b + 4]  = 0x71; code[b + 5]  = 0x30; wr16(code + b + 6, mid_j);
+                            code[b + 8]  = 0x94; code[b + 9]  = 0x0a;
+                            code[b + 10] = 0x0a; code[b + 11] = 0x03;
+                            code[b + 12] = 0x38; code[b + 13] = 0x03; wr16(code + b + 14, 0x001cu);
+                            memset(code + b + 16, 0, 38);
+                            edits++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return edits;
 }
 
 /* Unlock Pro Photo RAW (item 237) & 8-bit Video Log UI/gate + TonemapCurve ZoomManager hook. */
@@ -2123,8 +2241,6 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
     uint32_t sid_hassat  = dex_find_str_id(dex, dlen, &dv, "Warning: hasSATCamera(): #init() failed.");
     uint32_t sid_vsatdbg = dex_find_str_id(dex, dlen, &dv, "supportVideoSAT: debug prop force true");
     uint32_t sid_satldc  = dex_find_str_id(dex, dlen, &dv, "setSATUltraWideLDC: ");
-    uint32_t sid_h264    = dex_find_str_id(dex, dlen, &dv, "setupRecorder: H264 bitrate = ");
-    uint32_t sid_hevc    = dex_find_str_id(dex, dlen, &dv, "HEVC: no pre-defined bitrate for ");
     uint32_t sid_zm_upd  = dex_find_str_id(dex, dlen, &dv, "onZoomingActionUpdate(): changed from ");
     uint32_t sid_zm_cls  = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_str_id(dex, dlen, &dv, "ZoomManager") : 0xFFFFFFFFu;
     uint32_t sid_apply   = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_str_id(dex, dlen, &dv, "apply") : 0xFFFFFFFFu;
@@ -2244,66 +2360,6 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
                                 edits++; break;
                             }
                             if (j < lo + 2) break;
-                        }
-                    }
-                }
-                /* 11. H.264 Video Log bitrate boost (720p->25M, 1080p->42M, 4K->78M) */
-                size_t hpos = 0;
-                if (tries == 0 && sid_h264 != 0xFFFFFFFFu && clen >= 1024 &&
-                    dex_code_has_str(code, clen, sid_h264, &hpos) && hpos >= 80 &&
-                    code[hpos - 4] == 0x02 && code[hpos - 3] == 0x02 && code[hpos - 1] == 0x00) {
-                    uint8_t vsrc = code[hpos - 2];
-                    size_t lo = (hpos > 240) ? (hpos - 240) : 0, start = 0;
-                    for (size_t j = hpos - 64; j >= lo; j -= 2) {
-                        if (code[j] == 0x02 && code[j + 1] == vsrc && code[j + 2] == 0x02 && code[j + 3] == 0x00 &&
-                            code[j + 4] == 0x62 && code[j + 5] == 0x02) {
-                            start = j + 4; break;
-                        }
-                        if (j < lo + 2) break;
-                    }
-                    if (start && hpos > start && (hpos - start) >= 66 && (hpos - start) <= 240) {
-                        size_t span = hpos - start;
-                        code[start] = 0x02; code[start + 1] = 0x02; code[start + 2] = vsrc; code[start + 3] = 0x00;
-                        write_bitrate_mapper(code + start + 4, 2, 3, 25000000u, 42000000u, 78000000u);
-                        memset(code + start + 66, 0, span - 66);
-                        edits++;
-                    }
-                }
-                /* 12. HEVC Video Log bitrate boost (720p->19M, 1080p->33M, 4K->63M) */
-                if (tries == 0 && regs >= 2 && sid_hevc != 0xFFFFFFFFu && clen >= 96 && clen <= 600 &&
-                    dex_code_has_str(code, clen, sid_hevc, 0)) {
-                    uint8_t ret_op = code[clen - 2], r = code[clen - 1];
-                    uint8_t rr = (uint8_t)((r << 4) | r);
-                    if (ret_op == 0x0f && r < 16) {
-                        for (size_t pos = 0; pos + 6 < clen - 2; ) {
-                            size_t st = dex_insn_step(code, clen, pos);
-                            if (st == 0 || pos + st > clen) break;
-                            if (code[pos] == 0x52 && code[pos + 1] == rr &&
-                                code[pos + 4] == 0x28 &&
-                                ((int32_t)pos + 4 + (int32_t)(int8_t)code[pos + 5] * 2) == (int32_t)(clen - 2)) {
-                                size_t start = pos + 6;
-                                if (clen - 2 >= start + 66 && !dex_branch_inside(code, clen, start, clen - 2)) {
-                                    uint8_t fid0 = code[pos + 2], fid1 = code[pos + 3];
-                                    uint8_t t = (r == 0) ? 1 : 0;
-                                    for (size_t j = 0; j < start; ) {
-                                        size_t jst = dex_insn_step(code, clen, j);
-                                        if (!jst || j + jst > start) break;
-                                        if (code[j] == 0x28 && jst == 2 &&
-                                            ((int32_t)j + (int32_t)(int8_t)code[j + 1] * 2) == (int32_t)(clen - 2)) {
-                                            int32_t nr = ((int32_t)(start + 4) - (int32_t)j) / 2;
-                                            if (nr >= -128 && nr <= 127) code[j + 1] = (uint8_t)(int8_t)nr;
-                                        }
-                                        j += jst;
-                                    }
-                                    code[start] = 0x52; code[start + 1] = rr;
-                                    code[start + 2] = fid0; code[start + 3] = fid1;
-                                    write_bitrate_mapper(code + start + 4, r, t, 19000000u, 33000000u, 63000000u);
-                                    memset(code + start + 66, 0, (clen - 2) - (start + 66));
-                                    edits++;
-                                    break;
-                                }
-                            }
-                            pos += st;
                         }
                     }
                 }
@@ -2507,6 +2563,8 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
     edits += apply_raw_log_patches(dex, dlen, out_smoother_hooked);
     /* 17. Open Gate 4:3 (Video & Pro Video LOG) */
     edits += apply_opengate_patches(dex, dlen, out_smoother_hooked);
+    /* 18. Smart Bitrate passthrough (SDR vs LOG) + Optional 24fps Cinema Cadence */
+    edits += apply_bitrate_and_24fps_patches(dex, dlen);
     return edits;
 }
 
@@ -2687,7 +2745,8 @@ static int cmd_patch_apk(const char *src, const char *dst) {
         int oe = apply_sat_ois_zoom_fix(dex, ze.csz);
         int re = apply_raw_log_patches(dex, ze.csz, &smoother_hooked);
         int og = apply_opengate_patches(dex, ze.csz, &smoother_hooked);
-        int e = pe + me + se + oe + re + og;
+        int br = apply_bitrate_and_24fps_patches(dex, ze.csz);
+        int e = pe + me + se + oe + re + og + br;
         if (find_bytes(dex, ze.csz, RULE_BLOB + DEX_A0_TRAMPOLINE_OFF, 20, 0) != (size_t)-1) {
             smoother_hooked = 1;
         }

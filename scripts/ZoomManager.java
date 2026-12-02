@@ -42,14 +42,17 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
     private static final ZoomManager TICK_LISTENER = new ZoomManager(ROLE_TICK);
     private final int role;
     private static final String TAG = "GarnetZoomSmoother";
-    private static final float TAU_MS = 115.0f;                  // responsive ease-out time constant
+    private static final float TAU_MS = 115.0f;                  // base exponential time constant
     private static final float ZOOM_OUT_ALPHA_SCALE = 0.36f;     // ultra-smooth log-zoom deceleration on zoom out
+    private static final float ZOOM_IN_ALPHA_SCALE = 0.48f;      // smooth progressive log-zoom on zoom in
     private static final float PREWARM_HOLD_MS = 110.0f;         // IMX355 wakeup & AE/AWB convergence window
     private static final float PREWARM_END_RATIO = 0.990f;       // subtle 1.000 -> 0.990 creep during pre-warm
     private static final float ZOOM_OUT_RAMP_MS = 240.0f;        // smoothstep soft-start after pre-warm
     private static final float ZOOM_OUT_MIN_RAMP = 0.12f;
-    private static final float SWITCH_ZONE_LOW = 0.96f;          // physical UW -> Wide handoff zone
-    private static final float SWITCH_ZONE_HIGH = 1.03f;
+    private static final float ZOOM_IN_RAMP_MS = 190.0f;         // smoothstep soft-start on zoom in
+    private static final float ZOOM_IN_MIN_RAMP = 0.16f;
+    private static final float SWITCH_ZONE_LOW = 0.92f;          // physical UW -> Wide handoff zone
+    private static final float SWITCH_ZONE_HIGH = 1.04f;
     private static final float SWITCH_ZONE_IN_DAMP = 0.55f;      // gentler crossing on 0.6x -> 1.0x
     private static final float SNAP_EPSILON = 0.0018f;
     private static final long MIN_VSYNC_DT_MS = 4L;
@@ -397,6 +400,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         if (target <= cur) {
             // Zoom OUT: pre-warm micro-hold for Wide->UW physical switch so IMX355 locks AE/AWB
             // before crossing 0.99x, followed by smoothstep soft-start + log-zoom deceleration.
+            boolean crossingOut = (cur >= 0.95f && cur <= 1.05f && target < 0.96f);
             boolean wideToUw = (animStartRatio >= 0.99f && animStartRatio <= 1.05f && target < 0.96f);
             if (wideToUw && totalElapsed < PREWARM_HOLD_MS) {
                 float p = Math.max(0.0f, totalElapsed / PREWARM_HOLD_MS);
@@ -414,15 +418,25 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                     ramp = ZOOM_OUT_MIN_RAMP + (1.0f - ZOOM_OUT_MIN_RAMP) * s;
                 }
                 alpha *= ZOOM_OUT_ALPHA_SCALE * ramp;
+                if (!wideToUw && crossingOut) {
+                    alpha *= 0.60f;
+                }
                 next = (float) (cur * Math.pow(target / cur, alpha));
             }
         } else {
-            // Zoom IN: responsive exponential ease-out with gentler damping across UW->Wide handoff
+            // Zoom IN: symmetric log-space ease-out with smoothstep soft-start (no sharp initial kick)
+            float ramp = 1.0f;
+            if (totalElapsed < ZOOM_IN_RAMP_MS) {
+                float x = Math.max(0.0f, totalElapsed / ZOOM_IN_RAMP_MS);
+                float s = x * x * (3.0f - 2.0f * x);
+                ramp = ZOOM_IN_MIN_RAMP + (1.0f - ZOOM_IN_MIN_RAMP) * s;
+            }
+            alpha *= ZOOM_IN_ALPHA_SCALE * ramp;
             boolean uwToWide = (animStartRatio < 0.96f && target >= 0.99f);
             if (uwToWide && cur >= SWITCH_ZONE_LOW && cur <= SWITCH_ZONE_HIGH) {
                 alpha *= SWITCH_ZONE_IN_DAMP;
             }
-            next = cur + (target - cur) * alpha;
+            next = (float) (cur * Math.pow(target / cur, alpha));
         }
 
         frameCount++;
@@ -1139,18 +1153,46 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             CamcorderProfile p = (CamcorderProfile) profFld.get(userRecordSetting);
             if (p == null) return;
             int mode = getCurrentMode();
+            boolean logOn = isProVideoLogEnabled();
+            boolean hevc = (p.videoCodec == 5); // MediaRecorder.VideoEncoder.HEVC
             if (openGateEnabled && (mode == 162 || mode == 180)) {
-                // Native 8.08MP 4:3 Open Gate (matches 4K pixel count, passes Venus HW AVC/HEVC & HAL stream map)
+                // Native 8.08MP 4:3 Open Gate (30fps default, respects optional 24fps cinema mode)
+                int ogFps = (p.videoFrameRate == 24) ? 24 : 30;
                 p.videoFrameWidth = 3280;
                 p.videoFrameHeight = 2464;
-                p.videoFrameRate = 30;
-                if (p.videoBitRate < 78000000) {
-                    p.videoBitRate = 78000000;
-                }
+                p.videoFrameRate = ogFps;
+                p.videoBitRate = logOn ? (hevc ? 63000000 : 78000000) : (hevc ? 45000000 : 58000000);
                 if (rangeFld != null) {
-                    rangeFld.set(userRecordSetting, Range.create(Integer.valueOf(30), Integer.valueOf(30)));
+                    rangeFld.set(userRecordSetting, Range.create(Integer.valueOf(ogFps), Integer.valueOf(ogFps)));
                 }
-                Log.i(TAG, "OpenGate 4:3 active (mode=" + mode + " 3280x2464@30fps br=" + p.videoBitRate + ")");
+                Log.i(TAG, "OpenGate 4:3 active (mode=" + mode + " log=" + logOn
+                        + " 3280x2464@" + ogFps + "fps br=" + p.videoBitRate + ")");
+            } else if (mode == 162 || mode == 180) {
+                // Smart bitrate split: daily SDR sweet-spot (-35-40% size) vs high-bitrate Canon Log
+                long pixels = (long) p.videoFrameWidth * (long) p.videoFrameHeight;
+                if (logOn) {
+                    if (pixels >= 7000000L) {
+                        p.videoBitRate = hevc ? 63000000 : 78000000;
+                    } else if (pixels >= 1800000L) {
+                        p.videoBitRate = hevc ? 33000000 : 42000000;
+                    } else {
+                        p.videoBitRate = hevc ? 19000000 : 25000000;
+                    }
+                } else {
+                    if (pixels >= 7000000L) {
+                        p.videoBitRate = hevc ? 45000000 : 58000000;
+                    } else if (pixels >= 1800000L) {
+                        if (p.videoFrameRate >= 50) {
+                            p.videoBitRate = hevc ? 28000000 : 36000000;
+                        } else {
+                            p.videoBitRate = hevc ? 20000000 : 26000000;
+                        }
+                    } else {
+                        p.videoBitRate = hevc ? 12000000 : 16000000;
+                    }
+                }
+                Log.i(TAG, (logOn ? "LOG" : "SDR") + " bitrate (" + p.videoFrameWidth + "x" + p.videoFrameHeight
+                        + "@" + p.videoFrameRate + " hevc=" + hevc + " br=" + p.videoBitRate + ")");
             }
             if (sizeFld != null) {
                 sizeFld.set(userRecordSetting, new Size(p.videoFrameWidth, p.videoFrameHeight));

@@ -78,7 +78,7 @@ LZ1L_NEW = (
     "00000000"          # nop; nop
 )
 
-# video/z;->k (H.264 Video Log bitrate boost: 720p->25M, 1080p->42M, 4K->78M)
+# video/z;->k (H.264 bitrate passthrough: delegates SDR sweet-spot vs LOG grading bitrates to ZoomManager)
 H264_EXP = (
     "62024c306e10b00902000c0262033bd75263fc44526412452207fe23701060d1"
     "07006e2066d137001a0370106e206ad137006e2066d147001a0391106e206ad1"
@@ -88,22 +88,24 @@ H264_EXP = (
     "54670445722026d442000c021f02fc237110bad002000a025972523f01322803"
     "02021200"
 )
-H264_NEW = (
-    "02021200140300127a0034321c001403c0e1e40035320600140240787d012812"
-    "1403003fab0135320600140280de80022809140300879303353205001402802f"
-    "a604" + ("00" * 130)
-)
+H264_NEW = "02021200" + ("00" * 192)
 HEVC_EXP = (
-    "28335277553f2830"
+    "62003bd75270543f5271583f2202fe23701060d102006e2066d102001a007010"
+    "6e206ad102006e2066d112001a008f106e206ad102006e1077d102000c007100"
+    "5d0700000c016e10590701000c0112021a03452a1a04dc7a1b055d2c01003801"
+    "4100711031e701000a0138013b007100d82800000a01390108007100d4280000"
+    "0a0138012f0062011945722022d401000a06380627006e2027d103000c032322"
+    "782b7130032c3402722026d401000c001f008b2438001300722022d450000a01"
+    "38010d00722026d450000c071f07fc237110bad007000a0728335277553f2830"
     "62011a456e20a8d301000a0638061e006e20acd301000c001f008b2438001300"
     "722022d450000a0138010d00722026d450000c071f07fc237110bad007000a07"
-    "280f5277553f280c6e2027d103000c002321782b7130032c04015277553f"
+    "280f5277553f280c6e2027d103000c002321782b7130032c04015277553f0f07"
 )
-HEVC_NEW = (
-    "28065277553f28035277553f"
-    "140000127a0034071c001400c0e1e400350706001407c0ea210128121400003f"
-    "ab01350706001407408af7012809140000879303350705001407c04dc103" + ("00" * 28)
-)
+HEVC_NEW = "5277553f0f07" + ("00" * 314)
+FPS24_1080_EXP = "390a0300282072102be20a000c00721001e200000a0338031700721002e200000c031f0376296e1051df03000a03130418063343eeff"
+FPS24_1080_NEW = "130418067130cea0940a0a0338031c00" + ("00" * 38)
+FPS24_4K_EXP = "54b93ae039096400"
+FPS24_4K_NEW = "1219290081000000"
 RAW_CB_EXP = "07011f0175286e10ece401000b016e10271f07000b0431010104380113005461e4de6e10a9e401000a0139010b005461e4de7120bfe471000c01380103000710"
 RAW_CB_NEW = "2001752838011e0007011f0175286e10ece401000b016e10271f07000b043101010438010f005461e4de7120bfe471000c013801070007100000000000000000"
 ZLOG_TR = "1a06067f711052d006000c061a07ca8a1c08ef232430732b88080c086e3067d076080c062430782bed0f0c0712086e30e3d18607"
@@ -121,6 +123,7 @@ DEX_PATCHES = {
         ("LZ1/l;->onAnimationUpdate (zero-bounce instant first step)", 0x500232, LZ1L_EXP, LZ1L_NEW),
         ("LZ1/s;->onAnimationStart (NOP A4 targetZoom collision)", 0x50071A, "72207e110100", "000000000000"),
         ("dual/a;->onAnimationStart (NOP A4 targetZoom collision)", 0x7C9BEE, "72207e111000", "000000000000"),
+        ("Lb0/U;->i (optional 1080p 24fps cinema cadence; 30fps stays default)", 0x6F54AA, FPS24_1080_EXP, FPS24_1080_NEW),
         ("Lb0/U;->i (FHD60 on Wide/VideoSAT; clamp UW/Front/Macro to 30fps+EIS)", 0x6F551C, "7130d8a0210c0a0138010900", "52c13ed7dd01010339010900"),
         ("Lb0/U;->q (unlock FHD60 VideoSAT)", 0x6F5BC0, "38023400", "28340000"),
         ("Lb0/U;->q (unlock Video Log across 720p/1080p/60fps/4K)", 0x6F6148, "38081d00", "281d0000"),
@@ -157,8 +160,9 @@ DEX_PATCHES = {
         ("Lr3/d;->s0 (keep Photo SAT OIS enabled > 1.0x zoom)", 0x83EC34, "3d000800", "29000800"),
         ("applySATUltraWideLDC (bypass B0 check for SAT UW LDC)", 0x876A4C, "38050900", "00000000"),
         ("BaseModule;->updateUltraWideLDC (bypass B0 check for SAT UW LDC)", 0x514994, "38002e00", "00000000"),
-        ("video/z;->k (H.264 Video Log bitrate: 720p->25M, 1080p->42M, 4K->78M)", 0x568B8E, H264_EXP, H264_NEW),
-        ("video/I;->a (HEVC Video Log bitrate: 720p->19M, 1080p->33M, 4K->63M)", 0x5606BC, HEVC_EXP, HEVC_NEW),
+        ("video/z;->k (H.264 bitrate passthrough -> ZoomManager SDR/LOG split)", 0x568B8E, H264_EXP, H264_NEW),
+        ("video/I;->a (HEVC bitrate passthrough -> ZoomManager SDR/LOG split)", 0x5605E4, HEVC_EXP, HEVC_NEW),
+        ("Lw5/e;->A1 (optional 4K 24fps cinema cadence; 30fps stays default)", 0x88CA3C, FPS24_4K_EXP, FPS24_4K_NEW),
         ("Lw5/Q$f;->onImageAvailable (guard Lw5/T check-cast for RAW shot)", 0x870EC6, RAW_CB_EXP, RAW_CB_NEW),
         ("Lw5/e;->v2 (unlock Pro Photo RAW item 237)", 0x89460C, "38002700", "00000000"),
         ("Lw5/d;->A0 (unlock Video Log format)", 0x888224, "545047e039003c00", "12100f0000000000"),
@@ -279,7 +283,7 @@ def append_stored_dex(apk_buf: bytearray, dex_name: str, dex_data: bytes) -> byt
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Apply v1.8.0 DEX patches + ZoomManager smoother/VideoLog to stock com.android.camera.apk")
+    ap = argparse.ArgumentParser(description="Apply v2.1.0 DEX patches + ZoomManager smoother/VideoLog/OpenGate/24fps to stock com.android.camera.apk")
     ap.add_argument("--stock-apk", required=True, help="Path to stock com.android.camera.apk")
     ap.add_argument("--out-apk", required=True, help="Output path for patched APK")
     args = ap.parse_args()
