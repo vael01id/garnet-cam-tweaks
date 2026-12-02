@@ -1,6 +1,6 @@
 id=garnet_oos16_uw_fix
 name=Garnet Cam Tweaks
-version=v2.0.0
-versionCode=2000
+version=v2.0.1
+versionCode=2001
 author=Vael
 description=Universal anti-bootloop camera tweaks for garnet (OOS16, HyperOS, AOSP): 3.3K Open Gate 4:3 (3280x2464@30fps, Video & Pro Video LOG), full 4:3 sensor readout for 16:9 Video (richer color & cleaner NR), fixed 30fps (no 25fps thermal drop), native lens switching, smooth zoom, zoomed OIS fix, Pro 10-bit RAW, Canon Log video, higher bitrates, OOS16 Pro/Flash fix, reduced oversharpening, calibrated colors & full 0.6x LDC.

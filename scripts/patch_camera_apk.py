@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Applies all v2.0.0 DEX bytecode patches and injects the 4-byte aligned STORED
+Applies all v2.0.1 DEX bytecode patches and injects the 4-byte aligned STORED
 ZoomManager smoother (`classes8.dex`) into the stock MIUI/Leica `com.android.camera.apk`
 used on garnet OxygenOS 16 port.
 

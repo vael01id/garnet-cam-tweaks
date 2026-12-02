@@ -843,25 +843,33 @@ static int patch_hal_camera_qcom(uint8_t *buf, size_t sz) {
         memcpy(buf + asf_pos + 8, ASF331_L2_REP, sizeof(ASF331_L2_REP));
         edits++;
     }
-    /* Titan640 (SM7435 / garnet) IPEANR121Titan640::PackIQRegisterSetting selective anti-watercolor NR:
-     * Bypass ONLY blurry CYLPF ([x8,#0x114] |= 0x2) on Pass 0 (Full) while keeping edge-preserving RNF ([x8,#0x4]),
-     * DCBlend2 ([x8,#0xb8]), DS4/DS16/DS64 passes, and Chroma 100% active for clean indoor walls + crisp detail. */
+    /* Titan640 (SM7435 / garnet) IPEANR121Titan640::PackIQRegisterSetting:
+     * 1) All cams: bypass blurry CYLPF YLPF_FILTERING ([x8,#0x114] |= 0x2) on Pass 0 (Full) for crisp detail.
+     * 2) UW (cam2) only: boost Chroma-only spatial NR (UYTb/VYTb shadows + TopLim=255 + keep RNF/DCBlend2/CLPF ON)
+     *    across Pass 0..2 to eliminate low-light red/magenta chroma speckles without blurring Luma. */
     size_t a640_pos = 0;
     if (find_unique(buf, sz, ANR121_HOOK_CTX, sizeof(ANR121_HOOK_CTX), &a640_pos) == 1 &&
         (a640_pos & 3) == 0 && is_in_rx_seg(buf, sz, a640_pos, sizeof(ANR121_HOOK_CTX))) {
         uint64_t hook_pc = a640_pos + 16, cave = 0;
-        if (alloc_rx_cave_for(buf, sz, hook_pc, 16, 0x30, &cave) == 0) {
-            static const uint32_t anr121_cave[7] = {
-                0xf9401a68u, /* ldr  x8, [x19, #0x30]        */
-                0xb40000a8u, /* cbz  x8, done (+20)          */
-                0x34000099u, /* cbz  w25, done (+16)         */
-                0xb941150au, /* ldr  w10, [x8, #0x114] (Full)*/
-                0x321f014au, /* orr  w10, w10, #0x2 (CYLPF=0)*/
-                0xb901150au, /* str  w10, [x8, #0x114]       */
-                0x3940ab88u  /* ldrb w8, [x28, #0x2a] (orig) */
+        if (alloc_rx_cave_for(buf, sz, hook_pc, 16, 0x120, &cave) == 0) {
+            static const uint32_t anr121_cave[70] = {
+                0xf9401a68u, 0xb4000888u, 0x34000879u, 0xb941150au, 0x321f014au,
+                0xb901150au, 0xf9400e69u, 0xb40007c9u, 0x3840152au, 0x3400078au,
+                0x71018d5fu, 0x54ffffa1u, 0x3940012au, 0x7101855fu, 0x54ffff41u,
+                0x3940052au, 0x7101b55fu, 0x54fffee1u, 0x3940092au, 0x71017d5fu,
+                0x540000a1u, 0x39400d2au, 0x7100c95fu, 0x54000080u, 0x17fffff0u,
+                0x7100c95fu, 0x54fffdc1u, 0x2a1903ebu, 0x71000d7fu, 0x54000049u,
+                0x5280006bu, 0xb940050au, 0x121e794au, 0xb900050au, 0xb940bd0au,
+                0x121f794au, 0xb900bd0au, 0xb941150au, 0x121b714au, 0xb901150au,
+                0x52801feeu, 0x390b510eu, 0x390be10eu, 0x910ad10cu, 0x910b610du,
+                0xd280000fu, 0x386f6989u, 0x386f69aau, 0xf10021ffu, 0x540000c2u,
+                0x0b090529u, 0x1100c129u, 0x0b0a054au, 0x1101014au, 0x14000003u,
+                0x0b490529u, 0x0b4a054au, 0x7103fd3fu, 0x1a8981c9u, 0x7103fd5fu,
+                0x1a8a81cau, 0x382f6989u, 0x382f69aau, 0x910005efu, 0xf10045ffu,
+                0x54fffda3u, 0x91147108u, 0x7100056bu, 0x54fffb61u, 0x3940ab88u
             };
-            for (int i = 0; i < 7; i++) wr32(buf + cave + (uint64_t)i * 4, anr121_cave[i]);
-            wr32(buf + cave + 28, arm64_b(cave + 28, hook_pc + 4, 0));
+            for (int i = 0; i < 70; i++) wr32(buf + cave + (uint64_t)i * 4, anr121_cave[i]);
+            wr32(buf + cave + 280, arm64_b(cave + 280, hook_pc + 4, 0));
             wr32(buf + hook_pc, arm64_b(hook_pc, cave, 0));
             edits++;
         }
