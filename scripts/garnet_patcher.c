@@ -897,6 +897,7 @@ static int patch_hal_camera_qcom(uint8_t *buf, size_t sz) {
     return edits;
 }
 
+
 static int patch_hal_mcreprocrt(uint8_t *buf, size_t sz) {
     size_t h = 0;
     if (!elf_has_str(buf, sz, "MultiCameraSATWithQSAT") ||
@@ -1063,6 +1064,7 @@ static int patch_hal_chi_override(uint8_t *buf, size_t sz) {
     }
     return edits;
 }
+
 
 static int cmd_patch_hal(const char *kind, const char *src, const char *dst) {
     size_t sz = 0;
@@ -1299,6 +1301,7 @@ typedef struct {
     uint32_t str_cnt, str_off;
     uint32_t type_cnt, type_off;
     uint32_t proto_cnt, proto_off;
+    uint32_t fld_cnt, fld_off;
     uint32_t meth_cnt, meth_off;
     uint32_t cls_sz, cls_off;
 } DexView;
@@ -1320,6 +1323,7 @@ static int dex_parse_view(const uint8_t *dex, size_t dlen, DexView *dv) {
     dv->str_cnt   = rd32(dex + 56); dv->str_off   = rd32(dex + 60);
     dv->type_cnt  = rd32(dex + 64); dv->type_off  = rd32(dex + 68);
     dv->proto_cnt = rd32(dex + 72); dv->proto_off = rd32(dex + 76);
+    dv->fld_cnt   = rd32(dex + 80); dv->fld_off   = rd32(dex + 84);
     dv->meth_cnt  = rd32(dex + 88); dv->meth_off  = rd32(dex + 92);
     dv->cls_sz    = rd32(dex + 96); dv->cls_off   = rd32(dex + 100);
     return 1;
@@ -1372,6 +1376,21 @@ static uint32_t dex_find_type_id(const uint8_t *dex, size_t dlen, const DexView 
     for (uint32_t t = 0; t < dv->type_cnt; t++) {
         if ((size_t)dv->type_off + (size_t)t * 4 + 4 > dlen) break;
         if (rd32(dex + dv->type_off + (size_t)t * 4) == sid) return t;
+    }
+    return 0xFFFFFFFFu;
+}
+
+static uint32_t dex_find_field_id(const uint8_t *dex, size_t dlen, const DexView *dv,
+                                  uint32_t cls_tid, const char *name, uint32_t *out_type_tid) {
+    uint32_t sid = dex_find_str_id(dex, dlen, dv, name);
+    if (cls_tid == 0xFFFFFFFFu || sid == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+    for (uint32_t f = 0; f < dv->fld_cnt; f++) {
+        size_t fo = (size_t)dv->fld_off + (size_t)f * 8;
+        if (fo + 8 > dlen) break;
+        if (rd16(dex + fo) == cls_tid && rd32(dex + fo + 4) == sid) {
+            if (out_type_tid) *out_type_tid = rd16(dex + fo + 2);
+            return f;
+        }
     }
     return 0xFFFFFFFFu;
 }
@@ -1556,6 +1575,7 @@ static int apply_dex_meth_rules(uint8_t *dex, size_t dlen) {
     return edits;
 }
 
+
 /* Bypass B0 vendor-tag availability gate before applySATUltraWideLDC() so
  * xiaomi.distortion.ultraWideDistortionEnable (0x81170002) is written on 0.6x SAT.
  * ProGuard-independent: resolves "applySATUltraWideLDC" method_id dynamically. */
@@ -1615,6 +1635,7 @@ static int apply_sat_uw_ldc_bypass(uint8_t *dex, size_t dlen) {
     return edits;
 }
 
+
 /* Keep OIS enabled across all SAT zoom ratios > 1.0x even when TeleOisSupported=0.
  * ProGuard-independent: resolves "isOISSupportedAfterZoom: " and replaces
  * const/high16 1.0f; cmpl-float v, zoom, 1.0f; if-lez v, +8 -> goto/16 +8. */
@@ -1664,6 +1685,7 @@ static int apply_sat_ois_zoom_fix(uint8_t *dex, size_t dlen) {
     return edits;
 }
 
+
 static int dex_branch_inside(const uint8_t *code, size_t clen, size_t lo, size_t hi) {
     size_t j = 0;
     while (j < clen) {
@@ -1683,7 +1705,27 @@ static int dex_branch_inside(const uint8_t *code, size_t clen, size_t lo, size_t
 }
 
 /* Universal Smart Bitrate passthrough (H.264/HEVC -> ZoomManager SDR vs LOG split)
- * + Optional 24fps Cinema Cadence unlock (1080p24 & 4K24; 30fps stays default). */
+ * + Optional 24fps Cinema Cadence + FHD24 VideoSAT (0.6x-10x + smooth zoom). */
+static uint16_t dex_find_p0a_a(const uint8_t *dex, size_t dlen, uint32_t cdata, uint16_t mid_j) {
+    size_t p = cdata;
+    uint32_t dm = 0, vm = 0, midx = 0;
+    dex_skip_fields(dex, dlen, &p, &dm, &vm);
+    for (uint32_t k = 0; k < dm; k++) {
+        midx += read_uleb128(dex, dlen, &p);
+        read_uleb128(dex, dlen, &p);
+        uint32_t coff = read_uleb128(dex, dlen, &p);
+        if (midx != mid_j || !coff || (size_t)coff + 16 > dlen) continue;
+        size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+        if (clen >= 26 && (size_t)coff + 16 + clen <= dlen) {
+            const uint8_t *c = dex + coff + 16 + clen - 10;
+            if (c[0] == 0x6e && c[1] == 0x20 && c[4] == 0x23 && c[5] == 0x00)
+                return rd16(c + 2);
+        }
+        break;
+    }
+    return 0xFFFFu;
+}
+
 static int apply_bitrate_and_24fps_patches(uint8_t *dex, size_t dlen) {
     DexView dv;
     if (!dex_parse_view(dex, dlen, &dv)) return 0;
@@ -1691,8 +1733,11 @@ static int apply_bitrate_and_24fps_patches(uint8_t *dex, size_t dlen) {
     uint32_t sid_hevc = dex_find_str_id(dex, dlen, &dv, "HEVC: no pre-defined bitrate for ");
     uint32_t sid_4k24 = dex_find_str_id(dex, dlen, &dv, "support4K24Fps.support is null");
     uint32_t sid_ccvq = dex_find_str_id(dex, dlen, &dv, "ComponentConfigVideoQuality");
+    uint32_t sid_vssq = dex_find_str_id(dex, dlen, &dv, "getVideoSatSupportedQualities  = ");
+    uint32_t sid_624  = dex_find_str_id(dex, dlen, &dv, "6,24");
     if (sid_h264 == 0xFFFFFFFFu && sid_hevc == 0xFFFFFFFFu &&
-        sid_4k24 == 0xFFFFFFFFu && sid_ccvq == 0xFFFFFFFFu) return 0;
+        sid_4k24 == 0xFFFFFFFFu && sid_ccvq == 0xFFFFFFFFu &&
+        sid_vssq == 0xFFFFFFFFu) return 0;
 
     int edits = 0;
     for (uint32_t ci = 0; ci < dv.cls_sz; ci++) {
@@ -1801,13 +1846,999 @@ static int apply_bitrate_and_24fps_patches(uint8_t *dex, size_t dlen) {
                             code[b + 72] == 0x71 && code[b + 73] == 0x30 &&
                             code[b + 76] == 0x90 && code[b + 77] == 0x0a) {
                             uint16_t mid_j = rd16(code + b + 74);
-                            /* Replace v10.contains(0x618) loop with standard j(0x618, v9, v10) check */
-                            code[b + 0]  = 0x13; code[b + 1]  = 0x04; wr16(code + b + 2, 0x0618u);
-                            code[b + 4]  = 0x71; code[b + 5]  = 0x30; wr16(code + b + 6, mid_j);
-                            code[b + 8]  = 0x94; code[b + 9]  = 0x0a;
-                            code[b + 10] = 0x0a; code[b + 11] = 0x03;
-                            code[b + 12] = 0x38; code[b + 13] = 0x03; wr16(code + b + 14, 0x001cu);
-                            memset(code + b + 16, 0, 38);
+                            uint16_t mid_p0a = dex_find_p0a_a(dex, dlen, cdata, mid_j);
+                            /* Prefer P0$a.a(0x618) so VideoSAT HAL v10 omission cannot hide 1080p24 */
+                            code[b + 0] = 0x13; code[b + 1] = 0x04; wr16(code + b + 2, 0x0618u);
+                            if (mid_p0a != 0xFFFFu) {
+                                code[b + 4]  = 0x12; code[b + 5]  = 0x13;
+                                code[b + 6]  = 0x38; code[b + 7]  = 0x09; wr16(code + b + 8, 0x0006u); /* if-eqz v9 -> skip null deref */
+                                code[b + 10] = 0x6e; code[b + 11] = 0x20; wr16(code + b + 12, mid_p0a);
+                                code[b + 14] = 0x49; code[b + 15] = 0x00;
+                                code[b + 16] = 0x0a; code[b + 17] = 0x03;
+                                code[b + 18] = 0x38; code[b + 19] = 0x03; wr16(code + b + 20, 0x0019u);
+                                memset(code + b + 22, 0, 32);
+                            } else {
+                                code[b + 4]  = 0x71; code[b + 5]  = 0x30; wr16(code + b + 6, mid_j);
+                                code[b + 8]  = 0x94; code[b + 9]  = 0x0a;
+                                code[b + 10] = 0x0a; code[b + 11] = 0x03;
+                                code[b + 12] = 0x38; code[b + 13] = 0x03; wr16(code + b + 14, 0x001cu);
+                                memset(code + b + 16, 0, 38);
+                            }
+                            edits++;
+                        }
+                    }
+                }
+
+                /* E. Enable VideoSAT (0.6x-10x lens switch + smooth zoom) in FHD24 ("6,24" -> "6") */
+                if (tries == 0 && sid_vssq != 0xFFFFFFFFu && sid_624 < 0x10000u &&
+                    clen >= 900 && clen <= 1600 && code[2] == 0x1a && code[3] == 0x01) {
+                    size_t vp = 0;
+                    if (dex_code_has_str(code, clen, sid_vssq, &vp) && vp >= 16 && vp + 122 <= clen &&
+                        code[vp + 0]  == 0x1a && code[vp + 1]  == 0x09 &&
+                        code[vp + 4]  == 0x71 && code[vp + 5]  == 0x20 &&
+                        code[vp + 10] == 0x0c && code[vp + 11] == 0x09 &&
+                        code[vp + 12] == 0x23 && code[vp + 13] == 0x7a &&
+                        code[vp + 16] == 0x1a && code[vp + 17] == 0x0b &&
+                        code[vp + 20] == 0x71 && code[vp + 21] == 0x30 &&
+                        code[vp + 88] == 0x6e && code[vp + 89] == 0x10 &&
+                        code[vp + 92] == 0x0d && code[vp + 93] == 0x00 &&
+                        code[vp + 94] == 0x6e && code[vp + 95] == 0x10 &&
+                        code[vp + 98] == 0x0d && code[vp + 99] == 0x00 &&
+                        code[vp + 102] == 0x2c && code[vp + 103] == 0x06 &&
+                        code[vp + 116] == 0x6e && code[vp + 117] == 0x20 &&
+                        code[vp + 120] == 0x1d && code[vp + 121] == 0x00) {
+                        uint16_t mid_eq = rd16(code + vp + 118);
+                        code[vp + 0]  = 0x28; code[vp + 1]  = 0x0d; /* skip LogC block */
+                        code[vp + 2]  = 0x1a; code[vp + 3]  = 0x09; wr16(code + vp + 4, (uint16_t)sid_624);
+                        code[vp + 6]  = 0x6e; code[vp + 7]  = 0x20; wr16(code + vp + 8, mid_eq);
+                        code[vp + 10] = 0xd9; code[vp + 11] = 0x00;
+                        code[vp + 12] = 0x0a; code[vp + 13] = 0x09;
+                        code[vp + 14] = 0x38; code[vp + 15] = 0x09; wr16(code + vp + 16, 0x0003u);
+                        code[vp + 18] = 0x07; code[vp + 19] = 0x1d; /* v13 = "6" */
+                        code[vp + 20] = 0x28; code[vp + 21] = 0x25; /* goto hashCode */
+                        memset(code + vp + 22, 0, 4);
+                        code[vp + 88] = 0x28; code[vp + 89] = 0xd5; /* getClass() -> "6,24" check */
+                        memset(code + vp + 90, 0, 4);
+                        edits++;
+                    }
+                }
+            }
+        }
+    }
+    return edits;
+}
+
+
+static int dex_range_in_try(const uint8_t *dex, size_t dlen, uint32_t coff, uint16_t tries, size_t clen,
+                            size_t b_start, size_t b_end) {
+    if (tries == 0) return 0;
+    size_t toff = (size_t)coff + 16 + clen + ((clen & 2) ? 2 : 0);
+    if (toff + (size_t)tries * 8 > dlen) return 1;
+    uint32_t bs_u = (uint32_t)(b_start / 2), be_u = (uint32_t)(b_end / 2);
+    for (uint16_t t = 0; t < tries; t++) {
+        uint32_t s = rd32(dex + toff + (size_t)t * 8);
+        uint16_t cnt = rd16(dex + toff + (size_t)t * 8 + 4);
+        if (bs_u < s + cnt && be_u > s) return 1;
+    }
+    return 0;
+}
+
+/* 52B 3-scratch-reg reflection call: ZoomManager.<m>(Object v_arg) */
+static size_t write_zm_call1_3reg(uint8_t *dst, uint16_t v_arg,
+                                  uint8_t r0, uint8_t r1, uint8_t r2,
+                                  uint16_t sid_zm, uint16_t sid_m,
+                                  uint16_t mid_fn, uint16_t mid_gm, uint16_t mid_in,
+                                  uint16_t tid_ob, uint16_t tid_ca, uint16_t tid_oa) {
+    const uint8_t tr[52] = {
+        0x1a, r0, (uint8_t)sid_zm, (uint8_t)(sid_zm >> 8),
+        0x71, 0x10, (uint8_t)mid_fn, (uint8_t)(mid_fn >> 8), r0, 0x00,
+        0x0c, r0,
+        0x1a, r1, (uint8_t)sid_m, (uint8_t)(sid_m >> 8),
+        0x1c, r2, (uint8_t)tid_ob, (uint8_t)(tid_ob >> 8),
+        0x24, 0x10, (uint8_t)tid_ca, (uint8_t)(tid_ca >> 8), r2, 0x00,
+        0x0c, r2,
+        0x6e, 0x30, (uint8_t)mid_gm, (uint8_t)(mid_gm >> 8), (uint8_t)(r0 | (r1 << 4)), r2,
+        0x0c, r0,
+        0x25, 0x01, (uint8_t)tid_oa, (uint8_t)(tid_oa >> 8), (uint8_t)v_arg, (uint8_t)(v_arg >> 8),
+        0x0c, r1,
+        0x12, r2,
+        0x6e, 0x30, (uint8_t)mid_in, (uint8_t)(mid_in >> 8), (uint8_t)(r0 | (r2 << 4)), r1
+    };
+    memcpy(dst, tr, sizeof(tr));
+    return sizeof(tr);
+}
+
+/* Unlock Video (FHD60 / single-lens) 6.0f digital zoom cap -> 10.0f across ZoomManager tree & Range holder. */
+static int apply_video_zoom_10x_patch(uint8_t *dex, size_t dlen) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+
+    uint32_t tid_range = dex_find_type_id(dex, dlen, &dv, "Landroid/util/Range;");
+    uint32_t tid_f     = dex_find_type_id(dex, dlen, &dv, "F");
+    uint32_t sid_zm    = dex_find_str_id(dex, dlen, &dv, "ZoomManager");
+    uint32_t mid_rcr   = dex_find_meth_id_shorty(dex, dlen, &dv, "Landroid/util/Range;", "create", "LLL");
+    if (tid_range == 0xFFFFFFFFu || sid_zm == 0xFFFFFFFFu || mid_rcr >= 0x10000u) return 0;
+
+    uint32_t z_tids[64];
+    int nz = 0;
+    uint32_t tid_rng_holder = 0xFFFFFFFFu;
+
+    /* Pass 1: locate ZoomManager base helper class (ZoomManager str + returns F) and Range<1..6> holder */
+    for (uint32_t ci = 0; ci < dv.cls_sz; ci++) {
+        size_t co = (size_t)dv.cls_off + (size_t)ci * 32;
+        if (co + 32 > dlen) break;
+        uint32_t cidx = rd32(dex + co), cdata = rd32(dex + co + 24);
+        if (!cdata) continue;
+        size_t p = cdata;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        for (int pass = 0; pass < 2; pass++) {
+            uint32_t cnt = (pass == 0) ? dm : vm, midx = 0;
+            for (uint32_t k = 0; k < cnt; k++) {
+                midx += read_uleb128(dex, dlen, &p);
+                read_uleb128(dex, dlen, &p);
+                uint32_t coff = read_uleb128(dex, dlen, &p);
+                if (!coff || (size_t)coff + 16 > dlen) continue;
+                size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+                if ((size_t)coff + 16 + clen > dlen || clen < 20) continue;
+                const uint8_t *code = dex + coff + 16;
+
+                if (nz < 64 && dex_code_has_str(code, clen, sid_zm, 0)) {
+                    size_t mnl = 0;
+                    dex_method_name_str(dex, dlen, &dv, midx, &mnl);
+                    if (mnl > 0 && (size_t)dv.meth_off + (size_t)midx * 8 + 8 <= dlen) {
+                        uint16_t pidx = rd16(dex + dv.meth_off + (size_t)midx * 8 + 2);
+                        if ((size_t)dv.proto_off + (size_t)pidx * 12 + 12 <= dlen &&
+                            rd32(dex + dv.proto_off + (size_t)pidx * 12 + 4) == tid_f) {
+                            int seen = 0;
+                            for (int z = 0; z < nz; z++) if (z_tids[z] == cidx) { seen = 1; break; }
+                            if (!seen) z_tids[nz++] = cidx;
+                        }
+                    }
+                }
+                if (tid_rng_holder == 0xFFFFFFFFu && clen <= 112 &&
+                    dex_meth_shorty_eq(dex, dlen, &dv, midx, "V") &&
+                    dex_code_has_invoke(code, clen, mid_rcr, 0)) {
+                    int has_1 = 0, has_2 = 0, has_6 = 0;
+                    for (size_t q = 0; q + 4 <= clen; ) {
+                        size_t st = dex_insn_step(code, clen, q);
+                        if (!st) break;
+                        if (st == 4 && code[q] == 0x15) {
+                            if (code[q + 2] == 0x80 && code[q + 3] == 0x3f) has_1 = 1;
+                            else if (code[q + 2] == 0x00 && code[q + 3] == 0x40) has_2 = 1;
+                            else if (code[q + 2] == 0xc0 && code[q + 3] == 0x40) has_6 = 1;
+                        }
+                        q += st;
+                    }
+                    if (has_1 && has_2 && has_6) tid_rng_holder = cidx;
+                }
+            }
+        }
+    }
+
+    /* Expand ZoomManager subclasses up to 3 inheritance hops */
+    for (int hop = 0; hop < 3 && nz > 0 && nz < 64; hop++) {
+        int added = 0;
+        for (uint32_t ci = 0; ci < dv.cls_sz && nz < 64; ci++) {
+            size_t co = (size_t)dv.cls_off + (size_t)ci * 32;
+            if (co + 32 > dlen) break;
+            uint32_t cidx = rd32(dex + co), sup = rd32(dex + co + 8);
+            int sup_in = 0, already = 0;
+            for (int z = 0; z < nz; z++) {
+                if (z_tids[z] == sup) sup_in = 1;
+                if (z_tids[z] == cidx) already = 1;
+            }
+            if (sup_in && !already) { z_tids[nz++] = cidx; added = 1; }
+        }
+        if (!added) break;
+    }
+
+    int edits = 0;
+    for (uint32_t ci = 0; ci < dv.cls_sz; ci++) {
+        size_t co = (size_t)dv.cls_off + (size_t)ci * 32;
+        if (co + 32 > dlen) break;
+        uint32_t cidx = rd32(dex + co), cdata = rd32(dex + co + 24);
+        if (!cdata) continue;
+        int is_zcls = 0;
+        for (int z = 0; z < nz; z++) if (z_tids[z] == cidx) { is_zcls = 1; break; }
+        if (!is_zcls && cidx != tid_rng_holder) continue;
+
+        size_t p = cdata;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        for (int pass = 0; pass < 2; pass++) {
+            uint32_t cnt = (pass == 0) ? dm : vm, midx = 0;
+            for (uint32_t k = 0; k < cnt; k++) {
+                midx += read_uleb128(dex, dlen, &p);
+                read_uleb128(dex, dlen, &p);
+                uint32_t coff = read_uleb128(dex, dlen, &p);
+                if (!coff || (size_t)coff + 16 > dlen) continue;
+                size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+                if ((size_t)coff + 16 + clen > dlen) continue;
+                uint8_t *code = dex + coff + 16;
+
+                if (cidx == tid_rng_holder) {
+                    if (clen <= 112 && dex_meth_shorty_eq(dex, dlen, &dv, midx, "V") &&
+                        dex_code_has_invoke(code, clen, mid_rcr, 0)) {
+                        for (size_t q = 0; q + 4 <= clen; ) {
+                            size_t st = dex_insn_step(code, clen, q);
+                            if (!st) break;
+                            if (st == 4 && code[q] == 0x15 && code[q + 2] == 0xc0 && code[q + 3] == 0x40) {
+                                code[q + 2] = 0x20; code[q + 3] = 0x41; /* 6.0f -> 10.0f */
+                                edits++;
+                            }
+                            q += st;
+                        }
+                    }
+                    continue;
+                }
+                if ((size_t)dv.meth_off + (size_t)midx * 8 + 8 > dlen) continue;
+                uint16_t pidx = rd16(dex + dv.meth_off + (size_t)midx * 8 + 2);
+                if ((size_t)dv.proto_off + (size_t)pidx * 12 + 12 > dlen) continue;
+                uint32_t rtid = rd32(dex + dv.proto_off + (size_t)pidx * 12 + 4);
+                if (rtid != tid_range && rtid != tid_f) continue;
+
+                for (size_t q = 0; q + 4 <= clen; ) {
+                    size_t st = dex_insn_step(code, clen, q);
+                    if (!st) break;
+                    if (st == 4 && code[q] == 0x15 && code[q + 2] == 0xc0 && code[q + 3] == 0x40) {
+                        code[q + 2] = 0x20; code[q + 3] = 0x41; /* 6.0f -> 10.0f */
+                        edits++;
+                    }
+                    q += st;
+                }
+            }
+        }
+    }
+    return edits;
+}
+
+
+/* Keep multi-stop SAT zoom buttons (1x/3x/5x/10x, 0.6x hidden while rec) visible in FHD60 (162, "6,60"). */
+static int apply_fhd60_zoom_buttons_patch(uint8_t *dex, size_t dlen) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+
+    uint32_t sid_vsat   = dex_find_str_id(dex, dlen, &dv, "getVideoSatSupportedQualities  = ");
+    uint32_t sid_sat_en = dex_find_str_id(dex, dlen, &dv, "pref_camera_video_sat_enable_key");
+    uint32_t sid_660    = dex_find_str_id(dex, dlen, &dv, "6,60");
+    if (sid_660 == 0xFFFFFFFFu || (sid_vsat == 0xFFFFFFFFu && sid_sat_en == 0xFFFFFFFFu)) return 0;
+
+    int edits = 0;
+    for (uint32_t ci = 0; ci < dv.cls_sz; ci++) {
+        size_t co = (size_t)dv.cls_off + (size_t)ci * 32;
+        if (co + 32 > dlen) break;
+        uint32_t cdata = rd32(dex + co + 24);
+        if (!cdata) continue;
+        size_t p = cdata;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        for (int pass = 0; pass < 2; pass++) {
+            uint32_t cnt = (pass == 0) ? dm : vm, midx = 0;
+            for (uint32_t k = 0; k < cnt; k++) {
+                midx += read_uleb128(dex, dlen, &p);
+                read_uleb128(dex, dlen, &p);
+                uint32_t coff = read_uleb128(dex, dlen, &p);
+                if (!coff || (size_t)coff + 16 > dlen) continue;
+                size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+                if ((size_t)coff + 16 + clen > dlen || clen < 24) continue;
+                uint8_t *code = dex + coff + 16;
+                if (!dex_meth_shorty_eq(dex, dlen, &dv, midx, "ZIL")) continue;
+                if (!dex_code_has_str(code, clen, sid_vsat, 0) &&
+                    !dex_code_has_str(code, clen, sid_sat_en, 0)) continue;
+
+                for (size_t q = 0; q + 4 <= clen; ) {
+                    size_t st = dex_insn_step(code, clen, q);
+                    if (!st) break;
+                    int is_660 = ((st == 4 && code[q] == 0x1a && rd16(code + q + 2) == sid_660) ||
+                                  (st == 6 && code[q] == 0x1b && rd32(code + q + 2) == sid_660));
+                    if (is_660) {
+                        size_t end = (q + 24 <= clen) ? (q + 24) : clen;
+                        for (size_t r = q + st; r + 2 <= end; ) {
+                            size_t rst = dex_insn_step(code, clen, r);
+                            if (!rst) break;
+                            if (rst == 2 && code[r] == 0x12 && (code[r + 1] >> 4) == 5) {
+                                code[r + 1] = (uint8_t)((code[r + 1] & 0x0Fu) | 0x20u); /* #5 -> #2 ("6" bit) */
+                                edits++;
+                                break;
+                            }
+                            r += rst;
+                        }
+                    }
+                    q += st;
+                }
+            }
+        }
+    }
+    return edits;
+}
+
+
+/* Step 2: Disable 0.6x UltraWide in FHD60 ("6,60") while keeping 1.0x/3.0x/5.0x/10.0x buttons in preview+rec. */
+static int apply_fhd60_disable_uw_patch(uint8_t *dex, size_t dlen) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+
+    uint32_t sid_ratios = dex_find_str_id(dex, dlen, &dv,
+                            "getSupportedBackZoomOuterValues(): supportedZoomRatios = ");
+    uint32_t sid_660    = dex_find_str_id(dex, dlen, &dv, "6,60");
+    uint32_t sid_uw     = dex_find_str_id(dex, dlen, &dv, "Use ultra wide camera id");
+    if (sid_ratios == 0xFFFFFFFFu || sid_660 == 0xFFFFFFFFu) return 0;
+
+    uint32_t mid_str_eq = dex_find_meth_id_shorty(dex, dlen, &dv,
+                            "Ljava/lang/String;", "equals", "ZL");
+    if (mid_str_eq == 0xFFFFFFFFu) return 0;
+
+    int edits = 0;
+    uint32_t mid_c = 0xFFFFFFFFu;
+    uint32_t mid_b0 = 0xFFFFFFFFu;
+    uint32_t uw_cdef_idx = 0xFFFFFFFFu;
+
+    uint32_t n_cdefs = dv.cls_sz;
+    for (uint32_t cidx = 0; cidx < n_cdefs; cidx++) {
+        const uint8_t *cd = dex + dv.cls_off + (size_t)cidx * 32;
+        uint32_t cdoff = rd32(cd + 24);
+        if (!cdoff || (size_t)cdoff >= dlen) continue;
+        size_t p = cdoff;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        uint32_t midx_cur = 0;
+        for (uint32_t m = 0; m < dm + vm; m++) {
+            if (m == dm) midx_cur = 0;
+            midx_cur += read_uleb128(dex, dlen, &p);
+            read_uleb128(dex, dlen, &p);
+            uint32_t coff = read_uleb128(dex, dlen, &p);
+            if (!coff || (size_t)coff + 16 > dlen) continue;
+            size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+            if ((size_t)coff + 16 + clen > dlen) continue;
+            uint8_t *code = dex + coff + 16;
+
+            size_t pos_r = 0;
+            if (mid_c == 0xFFFFFFFFu &&
+                dex_meth_shorty_eq(dex, dlen, &dv, midx_cur, "LIZ") &&
+                dex_code_has_str(code, clen, sid_ratios, &pos_r)) {
+                for (size_t q = 0; q + 16 <= clen; ) {
+                    size_t st = dex_insn_step(code, clen, q);
+                    if (!st) break;
+                    if (st == 6 && code[q] == 0x71 && (code[q + 1] & 0xF0u) == 0x20u) {
+                        uint16_t cand = rd16(code + q + 2);
+                        if (dex_meth_shorty_eq(dex, dlen, &dv, cand, "ZIZ")) {
+                            size_t win = (q + 40 <= clen) ? (q + 40) : clen;
+                            for (size_t r = q + st; r + 6 <= win; ) {
+                                size_t rst = dex_insn_step(code, clen, r);
+                                if (!rst) break;
+                                if (rst == 4 && code[r] == 0x38 && code[r + 4] == 0x21) {
+                                    mid_c = cand;
+                                    memset(code + r, 0, 4); /* NOP isRecording gate -> strip 0.6f in preview+rec */
+                                    edits++;
+                                    break;
+                                }
+                                r += rst;
+                            }
+                            if (mid_c != 0xFFFFFFFFu) break;
+                        }
+                    }
+                    q += st;
+                }
+            }
+            if (uw_cdef_idx == 0xFFFFFFFFu && sid_uw != 0xFFFFFFFFu &&
+                dex_meth_shorty_eq(dex, dlen, &dv, midx_cur, "IIIZ") &&
+                dex_code_has_str(code, clen, sid_uw, &pos_r)) {
+                uw_cdef_idx = cidx;
+            }
+        }
+    }
+    if (mid_c == 0xFFFFFFFFu) return edits;
+
+    uint8_t *c_code = (uint8_t *)0;
+    size_t c_clen = 0;
+    for (uint32_t cidx = 0; cidx < n_cdefs && !c_code; cidx++) {
+        const uint8_t *cd = dex + dv.cls_off + (size_t)cidx * 32;
+        uint32_t cdoff = rd32(cd + 24);
+        if (!cdoff || (size_t)cdoff >= dlen) continue;
+        size_t p = cdoff;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        uint32_t cur = 0;
+        for (uint32_t m = 0; m < dm + vm; m++) {
+            if (m == dm) cur = 0;
+            cur += read_uleb128(dex, dlen, &p);
+            read_uleb128(dex, dlen, &p);
+            uint32_t coff = read_uleb128(dex, dlen, &p);
+            if (cur == mid_c && coff && (size_t)coff + 16 <= dlen) {
+                c_clen = (size_t)rd32(dex + coff + 12) * 2;
+                if ((size_t)coff + 16 + c_clen <= dlen) c_code = dex + coff + 16;
+                break;
+            }
+        }
+    }
+    if (!c_code || c_clen < 152) return edits;
+
+    size_t sget_off = 0;
+    for (size_t q = 0; q + 12 <= c_clen; ) {
+        size_t st = dex_insn_step(c_code, c_clen, q);
+        if (!st) break;
+        if (q >= 0x5c && st == 4 && c_code[q] == 0x62 && sget_off == 0) sget_off = q;
+        if (sget_off && st == 6 && c_code[q] == 0x71 && c_code[q + 1] == 0x10 &&
+            dex_meth_shorty_eq(dex, dlen, &dv, rd16(c_code + q + 2), "ZI")) {
+            mid_b0 = rd16(c_code + q + 2);
+            break;
+        }
+        q += st;
+    }
+    if (!sget_off || mid_b0 == 0xFFFFFFFFu || c_clen - sget_off < 48) return edits;
+
+    uint8_t *b0_code = (uint8_t *)0;
+    size_t b0_clen = 0;
+    for (uint32_t cidx = 0; cidx < n_cdefs && !b0_code; cidx++) {
+        const uint8_t *cd = dex + dv.cls_off + (size_t)cidx * 32;
+        uint32_t cdoff = rd32(cd + 24);
+        if (!cdoff || (size_t)cdoff >= dlen) continue;
+        size_t p = cdoff;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        uint32_t cur = 0;
+        for (uint32_t m = 0; m < dm + vm; m++) {
+            if (m == dm) cur = 0;
+            cur += read_uleb128(dex, dlen, &p);
+            read_uleb128(dex, dlen, &p);
+            uint32_t coff = read_uleb128(dex, dlen, &p);
+            if (cur == mid_b0 && coff && (size_t)coff + 16 <= dlen) {
+                b0_clen = (size_t)rd32(dex + coff + 12) * 2;
+                if ((size_t)coff + 16 + b0_clen <= dlen) b0_code = dex + coff + 16;
+                break;
+            }
+        }
+    }
+    if (!b0_code || b0_clen < 32 || b0_code[0] != 0x71 || b0_code[8] != 0x1c ||
+        b0_code[12] != 0x6e || b0_code[20] != 0x1f || b0_code[24] != 0x6e || b0_code[30] != 0x0c) {
+        return edits;
+    }
+
+    size_t v2sat_ret = 0;
+    int ne_cnt = 0;
+    for (size_t q = 0; q + 6 <= sget_off; ) {
+        size_t st = dex_insn_step(c_code, sget_off, q);
+        if (!st) break;
+        if (st == 4 && c_code[q] == 0x33 && c_code[q + 1] == 0x20 &&
+            c_code[q + 2] == 0x03 && c_code[q + 3] == 0x00 &&
+            c_code[q + 4] == 0x0f && c_code[q + 5] == 0x01) {
+            ne_cnt++;
+            if (ne_cnt == 2) v2sat_ret = q;
+        }
+        q += st;
+    }
+    if (v2sat_ret) {
+        memset(c_code + v2sat_ret, 0, 6); /* Bypass getVideo2SATCameraId() == -1 on garnet */
+        edits++;
+    }
+
+    if (rd16(c_code - 16 + 4) < 2) wr16(c_code - 16 + 4, 2); /* outs_size >= 2 for v()/getComponentValue/equals */
+    memset(c_code + sget_off, 0, c_clen - sget_off);
+    memcpy(c_code + sget_off, b0_code, 32);
+    c_code[sget_off + 9]  = 0x02; /* const-class v2, U */
+    c_code[sget_off + 16] = 0x20; /* invoke-virtual {v0, v2}, .v */
+    c_code[sget_off + 28] = 0x30; /* invoke-virtual {v0, v3}, .getComponentValue */
+    c_code[sget_off + 31] = 0x00; /* move-result-object v0 */
+    size_t w = sget_off + 32;
+    if (sid_660 < 0x10000u) {
+        c_code[w] = 0x1a; c_code[w + 1] = 0x02;
+        c_code[w + 2] = (uint8_t)(sid_660 & 0xFFu);
+        c_code[w + 3] = (uint8_t)((sid_660 >> 8) & 0xFFu);
+        w += 4;
+    } else {
+        c_code[w] = 0x1b; c_code[w + 1] = 0x02;
+        c_code[w + 2] = (uint8_t)(sid_660 & 0xFFu);
+        c_code[w + 3] = (uint8_t)((sid_660 >> 8) & 0xFFu);
+        c_code[w + 4] = (uint8_t)((sid_660 >> 16) & 0xFFu);
+        c_code[w + 5] = (uint8_t)((sid_660 >> 24) & 0xFFu);
+        w += 6;
+    }
+    c_code[w] = 0x6e; c_code[w + 1] = 0x20;
+    c_code[w + 2] = (uint8_t)(mid_str_eq & 0xFFu);
+    c_code[w + 3] = (uint8_t)((mid_str_eq >> 8) & 0xFFu);
+    c_code[w + 4] = 0x02; c_code[w + 5] = 0x00; /* invoke-virtual {v2, v0}, String.equals */
+    c_code[w + 6] = 0x0a; c_code[w + 7] = 0x00; /* move-result v0 */
+    c_code[w + 8] = 0x0f; c_code[w + 9] = 0x00; /* return v0 */
+    edits++;
+
+    if (uw_cdef_idx != 0xFFFFFFFFu && mid_c < 0x10000u) {
+        const uint8_t *cd = dex + dv.cls_off + (size_t)uw_cdef_idx * 32;
+        size_t p = rd32(cd + 24);
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        uint32_t cur = 0;
+        for (uint32_t m = 0; m < dm + vm; m++) {
+            if (m == dm) cur = 0;
+            cur += read_uleb128(dex, dlen, &p);
+            read_uleb128(dex, dlen, &p);
+            uint32_t coff = read_uleb128(dex, dlen, &p);
+            if (!coff || (size_t)coff + 16 > dlen) continue;
+            size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+            if ((size_t)coff + 16 + clen > dlen) continue;
+            uint8_t *code = dex + coff + 16;
+            size_t pos_uw = 0;
+            if (!dex_meth_shorty_eq(dex, dlen, &dv, cur, "IIIZ") ||
+                !dex_code_has_str(code, clen, sid_uw, &pos_uw)) continue;
+            for (size_t q = 0; q + 36 <= clen; ) {
+                size_t st = dex_insn_step(code, clen, q);
+                if (!st) break;
+                if (st == 4 && code[q] == 0x33 && code[q + 4] == 0x39 &&
+                    code[q + 8] == 0x71 && code[q + 9] == 0x10 && code[q + 14] == 0x0a &&
+                    code[q + 16] == 0x38) {
+                    int16_t skip_rel = (int16_t)rd16(code + q + 6);
+                    size_t skip_target = q + 4 + (size_t)skip_rel * 2;
+                    size_t nop_end = 0;
+                    for (size_t r = q + 18; r + 4 <= clen && r <= q + 56; ) {
+                        size_t rst = dex_insn_step(code, clen, r);
+                        if (!rst) break;
+                        if (rst == 4 && code[r] == 0x38 &&
+                            r + (size_t)(int16_t)rd16(code + r + 2) * 2 == skip_target) {
+                            nop_end = r;
+                            break;
+                        }
+                        r += rst;
+                    }
+                    int32_t new_rel = (int32_t)skip_rel - 6; /* skip_target - (q + 16) in units */
+                    if (nop_end >= q + 20 && new_rel > 0 && new_rel < 0x4000) {
+                        if (rd16(code - 16 + 4) < 2) wr16(code - 16 + 4, 2);
+                        uint8_t mode_reg = (uint8_t)(code[q + 12] & 0x0Fu);
+                        memset(code + q + 8, 0, nop_end - (q + 8));
+                        code[q + 8]  = 0x71; code[q + 9]  = 0x20;
+                        code[q + 10] = (uint8_t)(mid_c & 0xFFu);
+                        code[q + 11] = (uint8_t)((mid_c >> 8) & 0xFFu);
+                        code[q + 12] = (uint8_t)(mode_reg | 0x20u); /* {vMode, v2(=0)} */
+                        code[q + 13] = 0x00;
+                        code[q + 14] = 0x0a; code[q + 15] = 0x05; /* move-result v5 */
+                        code[q + 16] = 0x39; code[q + 17] = 0x05; /* if-nez v5, skipTarget */
+                        code[q + 18] = (uint8_t)(new_rel & 0xFF);
+                        code[q + 19] = (uint8_t)((new_rel >> 8) & 0xFF);
+                        edits++;
+                        break;
+                    }
+                }
+                q += st;
+            }
+        }
+    }
+    return edits;
+}
+
+/* Step 3: Unlock 1080p60 (1596 / 0x63c) on Front camera (hardware CustomHFRFpsTable check t/y/u stays enforced). */
+static int apply_front_60fps_patch(uint8_t *dex, size_t dlen) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+
+    uint32_t n_cdefs = dv.cls_sz;
+    int edits = 0;
+    for (uint32_t cidx = 0; cidx < n_cdefs; cidx++) {
+        const uint8_t *cd = dex + dv.cls_off + (size_t)cidx * 32;
+        uint32_t cdoff = rd32(cd + 24);
+        if (!cdoff || (size_t)cdoff >= dlen) continue;
+        size_t p = cdoff;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        uint32_t midx = 0;
+        for (uint32_t m = 0; m < dm + vm; m++) {
+            if (m == dm) midx = 0;
+            midx += read_uleb128(dex, dlen, &p);
+            read_uleb128(dex, dlen, &p);
+            uint32_t coff = read_uleb128(dex, dlen, &p);
+            if (!coff || (size_t)coff + 16 > dlen) continue;
+            if (!dex_meth_shorty_eq(dex, dlen, &dv, midx, "VLLLLLIL") &&
+                !dex_meth_shorty_eq(dex, dlen, &dv, midx, "VLLLLIL")) continue;
+            size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+            if ((size_t)coff + 16 + clen > dlen) continue;
+            uint8_t *code = dex + coff + 16;
+            for (size_t q = 0; q + 28 <= clen; ) {
+                size_t st = dex_insn_step(code, clen, q);
+                if (!st) break;
+                if (st == 4 && code[q] == 0x13 && code[q + 2] == 0x3c && code[q + 3] == 0x06 &&
+                    code[q + 4] == 0x71 && code[q + 5] == 0x30 &&
+                    code[q + 10] == 0x0a && code[q + 12] == 0x38 && code[q + 13] == code[q + 11] &&
+                    code[q + 14] == 0x0f && code[q + 15] == 0x00) {
+                    if (code[q + 16] == 0x71 && code[q + 17] == 0x30 &&
+                        code[q + 22] == 0x0a && code[q + 24] == 0x38 && code[q + 25] == code[q + 23] &&
+                        code[q + 26] == 0x09 && code[q + 27] == 0x00) {
+                        memset(code + q + 12, 0, 4);
+                        edits++;
+                    } else if (code[q + 16] == 0x52 && code[q + 20] == 0xdd &&
+                               code[q + 23] == 0x03 && code[q + 24] == 0x39 &&
+                               code[q + 25] == code[q + 21] && code[q + 26] == 0x09 && code[q + 27] == 0x00) {
+                        memset(code + q + 12, 0, 4);
+                        code[q + 23] = 0xfa; /* (camId & 3)==0 -> (camId & -6)==0: allow cam 0/1/4, block aux 21/22 */
+                        edits++;
+                    }
+                }
+                q += st;
+            }
+        }
+    }
+    return edits;
+}
+
+/* Unlock Rear <-> Front camera flip during Video (162) recording & hook VideoModule lifecycle. */
+static int apply_video_flip_patches(uint8_t *dex, size_t dlen, int *out_zm_hooked) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+
+    uint32_t tid_fba = dex_find_type_id(dex, dlen, &dv,
+                         "Lcom/android/camera/fragment/bottom/action/FragmentBottomAction;");
+    uint32_t tid_vm  = dex_find_type_id(dex, dlen, &dv,
+                         "Lcom/android/camera/module/VideoModule;");
+    if (tid_fba == 0xFFFFFFFFu && tid_vm == 0xFFFFFFFFu) return 0;
+
+    uint32_t sid_cpk = (tid_fba != 0xFFFFFFFFu) ? dex_find_str_id(dex, dlen, &dv, "onClick: v9_camera_picker") : 0xFFFFFFFFu;
+
+    uint32_t sid_zm = 0xFFFFFFFFu, sid_b = 0xFFFFFFFFu, sid_c = 0xFFFFFFFFu, sid_d = 0xFFFFFFFFu;
+    uint32_t mid_fn = 0xFFFFFFFFu, mid_gm = 0xFFFFFFFFu, mid_in = 0xFFFFFFFFu;
+    uint32_t tid_ob = 0xFFFFFFFFu, tid_ca = 0xFFFFFFFFu, tid_oa = 0xFFFFFFFFu;
+    uint32_t mid_stop_vid = 0xFFFFFFFFu, sid_on_inact = 0xFFFFFFFFu, sid_rel_rec = 0xFFFFFFFFu, sid_rel_surf = 0xFFFFFFFFu;
+    uint32_t tid_rc = 0xFFFFFFFFu, tid_rt = 0xFFFFFFFFu, fid_rc_f = 0xFFFFFFFFu, fid_rt_f = 0xFFFFFFFFu;
+    int can_vm = 0;
+    if (tid_vm != 0xFFFFFFFFu) {
+        sid_zm = dex_find_str_id(dex, dlen, &dv, "ZoomManager");
+        sid_b  = dex_find_str_id(dex, dlen, &dv, "b");
+        sid_c  = dex_find_str_id(dex, dlen, &dv, "c");
+        sid_d  = dex_find_str_id(dex, dlen, &dv, "d");
+        mid_fn = dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/Class;", "forName", "LL");
+        mid_gm = dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/Class;", "getMethod", "LLL");
+        mid_in = dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/reflect/Method;", "invoke", "LLL");
+        tid_ob = dex_find_type_id(dex, dlen, &dv, "Ljava/lang/Object;");
+        tid_ca = dex_find_type_id(dex, dlen, &dv, "[Ljava/lang/Class;");
+        tid_oa = dex_find_type_id(dex, dlen, &dv, "[Ljava/lang/Object;");
+        can_vm = (sid_zm < 0x10000u && sid_b < 0x10000u && sid_c < 0x10000u && sid_d < 0x10000u &&
+                  mid_fn < 0x10000u && mid_gm < 0x10000u && mid_in < 0x10000u &&
+                  tid_ob < 0x10000u && tid_ca < 0x10000u && tid_oa < 0x10000u);
+        mid_stop_vid = dex_find_meth_id_shorty(dex, dlen, &dv,
+                           "Lcom/android/camera/module/VideoModule;", "stopVideoRecording", "ZZ");
+        sid_on_inact = dex_find_str_id(dex, dlen, &dv, "onInactive: ");
+        sid_rel_rec  = dex_find_str_id(dex, dlen, &dv, "releaseRecorder");
+        sid_rel_surf = dex_find_str_id(dex, dlen, &dv, "releaseRecordSurface: ");
+        uint32_t tid_z = dex_find_type_id(dex, dlen, &dv, "Z");
+        if (dex_find_field_id(dex, dlen, &dv, tid_vm, "mRecorderController", &tid_rc) < 0x10000u &&
+            tid_rc < 0x10000u) {
+            fid_rc_f = dex_find_field_id(dex, dlen, &dv, tid_rc, "f", &tid_rt);
+            if (fid_rc_f < 0x10000u && tid_rt < 0x10000u && tid_z != 0xFFFFFFFFu) {
+                uint32_t rt_t = 0xFFFFFFFFu;
+                uint32_t f = dex_find_field_id(dex, dlen, &dv, tid_rt, "f", &rt_t);
+                if (f < 0x10000u && rt_t == tid_z) fid_rt_f = f;
+            }
+        }
+    }
+
+    int edits = 0;
+    for (uint32_t ci = 0; ci < dv.cls_sz; ci++) {
+        size_t co = (size_t)dv.cls_off + (size_t)ci * 32;
+        if (co + 32 > dlen) break;
+        uint32_t cidx = rd32(dex + co), cdata = rd32(dex + co + 24);
+        if (!cdata || (cidx != tid_fba && cidx != tid_vm && cidx != tid_rc)) continue;
+        size_t p = cdata;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        for (int pass = 0; pass < 2; pass++) {
+            uint32_t cnt = (pass == 0) ? dm : vm, midx = 0;
+            for (uint32_t k = 0; k < cnt; k++) {
+                midx += read_uleb128(dex, dlen, &p);
+                read_uleb128(dex, dlen, &p);
+                uint32_t coff = read_uleb128(dex, dlen, &p);
+                if (!coff || (size_t)coff + 16 > dlen) continue;
+                uint16_t regs = rd16(dex + coff), ins = rd16(dex + coff + 2);
+                uint16_t outs = rd16(dex + coff + 4), tries = rd16(dex + coff + 6);
+                size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+                if ((size_t)coff + 16 + clen > dlen) continue;
+                uint8_t *code = dex + coff + 16;
+
+                if (cidx == tid_fba) {
+                    /* 1a. Recording/resume picker setup: swap 198 (v9_recording_snap) -> 193 (camera switch) */
+                    if ((dex_meth_shorty_eq(dex, dlen, &dv, midx, "VZZ") ||
+                         dex_meth_shorty_eq(dex, dlen, &dv, midx, "V")) && clen >= 200) {
+                        for (size_t q = 0; q + 4 <= clen; ) {
+                            size_t st = dex_insn_step(code, clen, q);
+                            if (!st) break;
+                            if (st == 4 && code[q] == 0x13 && (code[q + 1] & 0xF0u) == 0 &&
+                                code[q + 2] == 0xc6 && code[q + 3] == 0x00) {
+                                size_t lim = (q + 24 <= clen) ? (q + 24) : clen;
+                                for (size_t t = q + st; t + 6 <= lim; ) {
+                                    size_t tst = dex_insn_step(code, clen, t);
+                                    if (!tst) break;
+                                    if (tst == 6 && code[t] == 0x74 && code[t + 1] == 0x06) {
+                                        uint16_t tm = rd16(code + t + 2);
+                                        if (dex_meth_shorty_eq(dex, dlen, &dv, tm, "VLZIZL")) {
+                                            code[q + 2] = 0xc1; /* PICKER_CAMERA_SWITCH */
+                                            edits++;
+                                            break;
+                                        }
+                                    }
+                                    t += tst;
+                                }
+                            }
+                            q += st;
+                        }
+                    }
+                    /* 1b. Mode 162 (VZZ): bypass e0.L() skip & force picker flag .o = true across FHD60/EIS/substates */
+                    if (dex_meth_shorty_eq(dex, dlen, &dv, midx, "VZZ") && clen >= 200) {
+                        for (size_t q = 0; q + 12 <= clen; ) {
+                            size_t st = dex_insn_step(code, clen, q);
+                            if (!st) break;
+                            if (st == 6 && code[q] == 0x6e && code[q + 1] == 0x10 &&
+                                code[q + 6] == 0x0a && code[q + 8] == 0x39 && code[q + 9] == code[q + 7]) {
+                                uint16_t m0 = rd16(code + q + 2);
+                                if ((size_t)dv.meth_off + (size_t)m0 * 8 + 8 <= dlen) {
+                                    size_t tlen = 0;
+                                    const uint8_t *tstr = dex_class_type_str(dex, dlen, &dv, rd16(dex + dv.meth_off + (size_t)m0 * 8), &tlen);
+                                    if (tstr && tlen >= 4 && memcmp(tstr, "Le0/", 4) == 0) {
+                                        memset(code + q + 8, 0, 4); /* NOP if-nez -> keep setting .o on Front cam */
+                                        edits++;
+                                        size_t win_end = (q + 0xC8 <= clen) ? (q + 0xC8) : clen;
+                                        for (size_t r = q + 12; r + 8 <= win_end; ) {
+                                            size_t rst = dex_insn_step(code, clen, r);
+                                            if (!rst) break;
+                                            if (r + 8 <= win_end && code[r] == 0x0a && code[r + 1] < 16 &&
+                                                code[r + 2] == 0x5c && (code[r + 3] & 0x0Fu) == code[r + 1] &&
+                                                code[r + 6] == 0x28) {
+                                                uint16_t fid = rd16(code + r + 4);
+                                                if ((size_t)dv.fld_off + (size_t)fid * 8 + 8 <= dlen &&
+                                                    rd16(dex + dv.fld_off + (size_t)fid * 8) == tid_fba) {
+                                                    code[r] = 0x12;
+                                                    code[r + 1] = (uint8_t)(0x10u | code[r + 1]); /* const/4 vX, 1 */
+                                                    edits++;
+                                                }
+                                            } else if (r + 10 <= win_end && code[r] == 0x01 &&
+                                                       code[r + 2] == 0x28 && code[r + 3] == 0x02 &&
+                                                       code[r + 4] == 0x01 && code[r + 6] == 0x5c &&
+                                                       (code[r + 1] & 0x0Fu) == (code[r + 5] & 0x0Fu) &&
+                                                       (code[r + 7] & 0x0Fu) == (code[r + 5] & 0x0Fu)) {
+                                                uint16_t fid = rd16(code + r + 8);
+                                                if ((size_t)dv.fld_off + (size_t)fid * 8 + 8 <= dlen &&
+                                                    rd16(dex + dv.fld_off + (size_t)fid * 8) == tid_fba) {
+                                                    code[r + 4] = 0x12;
+                                                    code[r + 5] = (uint8_t)(0x10u | (code[r + 5] & 0x0Fu));
+                                                    edits++;
+                                                }
+                                            }
+                                            r += rst;
+                                        }
+                                    }
+                                }
+                            }
+                            q += st;
+                        }
+                    }
+                    /* 2. onClick: v9_camera_picker: bypass X3/a.b() (isDoingAction) & X3/a.h() (isRecording) */
+                    size_t pos_cpk = 0;
+                    if (sid_cpk != 0xFFFFFFFFu && dex_code_has_str(code, clen, sid_cpk, &pos_cpk)) {
+                        size_t q = pos_cpk;
+                        int did_b = 0, did_h = 0;
+                        size_t end = (pos_cpk + 80 <= clen) ? (pos_cpk + 80) : clen;
+                        while (q + 12 <= end) {
+                            size_t st = dex_insn_step(code, clen, q);
+                            if (!st || q + st > end) break;
+                            if (st == 6 && code[q] == 0x71 && code[q + 1] == 0x00 && code[q + 6] == 0x0a) {
+                                uint8_t v_res = code[q + 7];
+                                if (!did_b && code[q + 8] == 0x39 && code[q + 9] == v_res) {
+                                    memset(code + q + 8, 0, 4); /* NOP if-nez isDoingAction */
+                                    did_b = 1; edits++;
+                                } else if (did_b && !did_h && code[q + 8] == 0x38 && code[q + 9] == v_res) {
+                                    code[q + 8] = 0x29; code[q + 9] = 0x00; /* goto/16 past isRecording block */
+                                    did_h = 1; edits++;
+                                    break;
+                                }
+                            }
+                            q += st;
+                        }
+                    }
+                } else if (cidx == tid_vm) {
+                    size_t mnl = 0;
+                    const uint8_t *mn = dex_method_name_str(dex, dlen, &dv, midx, &mnl);
+                    if (can_vm && outs >= 3 && clen >= 76 && mn) {
+                    /* 3. VideoModule.stopVideoRecording:(Z)Z -> if (fromRelease) ZoomManager.b(this) */
+                    if (mnl == 18 && memcmp(mn, "stopVideoRecording", 18) == 0 &&
+                        dex_meth_shorty_eq(dex, dlen, &dv, midx, "ZZ") && ins == 2 && regs >= 8) {
+                        uint16_t v_this = regs - 2, v_rel = regs - 1;
+                        size_t bs = 0, be = 0;
+                        if (code[0] == 0x12 && code[2] == 0x13 && code[6] == 0x54) bs = 6; /* HOS4 v0=1, v1=9 */
+                        else if (code[0] == 0x54) bs = 0;
+                        if (bs == 0 || bs == 6) {
+                            size_t scan = bs;
+                            while (scan < clen && scan < 120) {
+                                size_t st = dex_insn_step(code, clen, scan);
+                                if (!st) break;
+                                /* Ends at static Boost.b() / Trace after LogK.i(...) */
+                                if (scan >= bs + 56 && st == 6 && code[scan] == 0x71 && code[scan + 1] == 0x00) {
+                                    be = scan; break;
+                                }
+                                scan += st;
+                            }
+                        }
+                        if (be >= bs + 56 && v_rel < 16 &&
+                            !dex_branch_inside(code, clen, bs, be) &&
+                            !dex_range_in_try(dex, dlen, coff, tries, clen, bs, be)) {
+                            uint8_t r0 = (bs == 6) ? 2 : 0;
+                            code[bs]     = 0x38;
+                            code[bs + 1] = (uint8_t)v_rel;
+                            code[bs + 2] = 0x1c; /* +28 code units = 2 + 26 (skips 52B refl call) */
+                            code[bs + 3] = 0x00;
+                            size_t w = write_zm_call1_3reg(code + bs + 4, v_this, r0, (uint8_t)(r0 + 1), (uint8_t)(r0 + 2),
+                                                           (uint16_t)sid_zm, (uint16_t)sid_b,
+                                                           (uint16_t)mid_fn, (uint16_t)mid_gm, (uint16_t)mid_in,
+                                                           (uint16_t)tid_ob, (uint16_t)tid_ca, (uint16_t)tid_oa);
+                            memset(code + bs + 4 + w, 0, be - (bs + 4 + w));
+                            edits++;
+                            if (out_zm_hooked) *out_zm_hooked = 1;
+                        }
+                    }
+                    /* 4. VideoModule.startRecordSession:()V -> ZoomManager.c(this) after mModuleStateMgr.n(J) */
+                    else if (mnl == 18 && memcmp(mn, "startRecordSession", 18) == 0 &&
+                             dex_meth_shorty_eq(dex, dlen, &dv, midx, "V") && ins == 1 && regs >= 6) {
+                        uint16_t v_this = regs - 1;
+                        /* Match invoke-interface at 0x1e (000f) returning to invoke-virtual {v0}, ... at be */
+                        size_t bs = 0, be = 0;
+                        if (code[30] == 0x72 && code[36] == 0x54) bs = 36;
+                        if (bs == 36) {
+                            for (size_t scan = bs; scan + 6 <= clen && scan < 140; ) {
+                                size_t st = dex_insn_step(code, clen, scan);
+                                if (!st) break;
+                                if (scan >= bs + 52 && st == 6 && code[scan] == 0x6e && code[scan + 1] == 0x10 &&
+                                    code[scan + 4] == 0x00 && code[scan + 5] == 0x00) {
+                                    be = scan; break;
+                                }
+                                scan += st;
+                            }
+                        }
+                        if (be >= bs + 52 && !dex_branch_inside(code, clen, bs, be) &&
+                            !dex_range_in_try(dex, dlen, coff, tries, clen, bs, be)) {
+                            size_t w = write_zm_call1_3reg(code + bs, v_this, 1, 2, 3,
+                                                           (uint16_t)sid_zm, (uint16_t)sid_c,
+                                                           (uint16_t)mid_fn, (uint16_t)mid_gm, (uint16_t)mid_in,
+                                                           (uint16_t)tid_ob, (uint16_t)tid_ca, (uint16_t)tid_oa);
+                            memset(code + bs + w, 0, be - (bs + w));
+                            edits++;
+                            if (out_zm_hooked) *out_zm_hooked = 1;
+                        }
+                    }
+                    /* 5. VideoModule.trySaveVidoeFile:(Z)V -> ZoomManager.d(this) + reload v1 + v4=0 */
+                    else if (mnl == 16 && memcmp(mn, "trySaveVidoeFile", 16) == 0 &&
+                             dex_meth_shorty_eq(dex, dlen, &dv, midx, "VZ") && ins == 2 && regs >= 8) {
+                        uint16_t v_this = regs - 2;
+                        /* 0000:54 60 .. (4B), 0002:54 00 .. (4B), 0004:54 01 .. (4B), 0006:54 62 .. */
+                        if (code[0] == 0x54 && code[4] == 0x54 && code[8] == 0x54 && code[9] == 0x01) {
+                            size_t bs = 12, be = 0;
+                            for (size_t scan = bs; scan + 4 <= clen && scan < 120; ) {
+                                size_t st = dex_insn_step(code, clen, scan);
+                                if (!st) break;
+                                if (st == 4 && code[scan] == 0x38 && code[scan + 1] == 0x01) {
+                                    be = scan; break;
+                                }
+                                scan += st;
+                            }
+                            if (be >= bs + 58 && !dex_branch_inside(code, clen, bs, be) &&
+                                !dex_range_in_try(dex, dlen, coff, tries, clen, bs, be)) {
+                                uint8_t reload_v1[4];
+                                memcpy(reload_v1, code + 8, 4);
+                                size_t w = write_zm_call1_3reg(code + bs, v_this, 2, 3, 4,
+                                                               (uint16_t)sid_zm, (uint16_t)sid_d,
+                                                               (uint16_t)mid_fn, (uint16_t)mid_gm, (uint16_t)mid_in,
+                                                               (uint16_t)tid_ob, (uint16_t)tid_ca, (uint16_t)tid_oa);
+                                memcpy(code + bs + w, reload_v1, 4); w += 4;
+                                code[bs + w++] = 0x12; code[bs + w++] = 0x04; /* const/4 v4, #0 for saveVideo */
+                                memset(code + bs + w, 0, be - (bs + w));
+                                edits++;
+                                if (out_zm_hooked) *out_zm_hooked = 1;
+                            }
+                        }
+                    }
+                    /* 6. VideoModule.onInactive:()V -> stopVideoRecording(true) so in-app flip finalizes segment */
+                    else if (mnl == 10 && memcmp(mn, "onInactive", 10) == 0 &&
+                             dex_meth_shorty_eq(dex, dlen, &dv, midx, "V") && ins == 1 && regs >= 2 &&
+                             mid_stop_vid < 0x10000u && sid_on_inact != 0xFFFFFFFFu) {
+                        size_t pos_oi = 0;
+                        if (dex_code_has_str(code, clen, sid_on_inact, &pos_oi)) {
+                            uint16_t v_this = regs - 1;
+                            size_t bs = 0xFFFFu, be = 0;
+                            uint8_t v_scr = 0, v_zero = 0xFFu;
+                            for (size_t q = 0; q + 6 <= clen && q <= pos_oi; ) {
+                                size_t st = dex_insn_step(code, clen, q);
+                                if (!st) break;
+                                if (st == 4 && code[q] == 0x54 && (code[q + 1] & 0xF0u) == ((v_this & 0xFu) << 4) &&
+                                    pos_oi - q <= 16) {
+                                    bs = q;
+                                    v_scr = code[q + 1] & 0x0Fu;
+                                }
+                                q += st;
+                            }
+                            if (bs < pos_oi && v_this < 16 && v_scr != v_this) {
+                                for (size_t q = bs; q + 6 <= clen && q <= bs + 24; ) {
+                                    size_t st = dex_insn_step(code, clen, q);
+                                    if (!st) break;
+                                    if (q > bs && q < pos_oi + 12 && st == 2 && code[q] == 0x12 &&
+                                        (code[q + 1] & 0xF0u) == 0) {
+                                        v_zero = code[q + 1] & 0x0Fu;
+                                    }
+                                    if (q >= pos_oi && st == 6 && code[q] == 0x71 && code[q + 1] == 0x30) {
+                                        be = q + st; break;
+                                    }
+                                    q += st;
+                                }
+                            }
+                            if (be >= bs + 16 && !dex_branch_inside(code, clen, bs, be) &&
+                                !dex_range_in_try(dex, dlen, coff, tries, clen, bs, be)) {
+                                size_t w = 0;
+                                if (v_zero != 0xFFu && v_zero != v_scr) {
+                                    code[bs + w++] = 0x12; code[bs + w++] = v_zero;
+                                }
+                                code[bs + w++] = 0x12; code[bs + w++] = (uint8_t)(0x10u | v_scr);
+                                code[bs + w++] = 0x6e; code[bs + w++] = 0x20;
+                                wr16(code + bs + w, (uint16_t)mid_stop_vid); w += 2;
+                                code[bs + w++] = (uint8_t)(v_this | (v_scr << 4)); code[bs + w++] = 0x00;
+                                memset(code + bs + w, 0, be - (bs + w));
+                                edits++;
+                            }
+                        }
+                    }
+                    }
+                    /* 7. Guard releaseRecordSurface while mRuntime.f (isRecording) is still true */
+                    if (sid_rel_surf != 0xFFFFFFFFu && fid_rc_f < 0x10000u && fid_rt_f < 0x10000u) {
+                        size_t pos_rs = 0;
+                        if (dex_code_has_str(code, clen, sid_rel_surf, &pos_rs)) {
+                            size_t st_rs = dex_insn_step(code, clen, pos_rs);
+                            uint8_t v_tmp = code[pos_rs + 1];
+                            size_t q_d = pos_rs + st_rs;
+                            if (v_tmp < 16 && q_d + 12 <= clen &&
+                                code[q_d] == 0x54 && code[q_d + 4] == 0x1d &&
+                                code[q_d + 6] == 0x54 && code[q_d + 10] == 0x38) {
+                                uint8_t v_rc = (code[q_d + 1] >> 4) & 0x0Fu;
+                                size_t q_if = q_d + 10, bs = q_if + 4, be = 0;
+                                size_t tgt = (size_t)((int32_t)q_if + (int32_t)(int16_t)rd16(code + q_if + 2) * 2);
+                                for (size_t q = bs; q + 6 <= clen && q < tgt; ) {
+                                    size_t st = dex_insn_step(code, clen, q);
+                                    if (!st) break;
+                                    if (st == 6 && code[q] == 0x71 && code[q + 1] == 0x30) {
+                                        be = q + 6; break;
+                                    }
+                                    q += st;
+                                }
+                                if (be >= bs + 12 && tgt > be && tgt < clen && code[tgt] == 0x1e &&
+                                    code[be] == 0x54 && (code[be + 1] & 0x0Fu) == v_tmp &&
+                                    !dex_branch_inside(code, clen, bs, be)) {
+                                    uint16_t rel_u = (uint16_t)((tgt - (bs + 8)) / 2);
+                                    code[bs + 0] = 0x54; code[bs + 1] = (uint8_t)(v_tmp | (v_rc << 4));
+                                    wr16(code + bs + 2, (uint16_t)fid_rc_f);
+                                    code[bs + 4] = 0x55; code[bs + 5] = (uint8_t)(v_tmp | (v_tmp << 4));
+                                    wr16(code + bs + 6, (uint16_t)fid_rt_f);
+                                    code[bs + 8] = 0x39; code[bs + 9] = v_tmp;
+                                    wr16(code + bs + 10, rel_u);
+                                    memset(code + bs + 12, 0, be - (bs + 12));
+                                    edits++;
+                                }
+                            }
+                        }
+                    }
+                } else if (cidx == tid_rc && sid_rel_rec != 0xFFFFFFFFu &&
+                           fid_rc_f < 0x10000u && fid_rt_f < 0x10000u) {
+                    /* 8. Guard RecorderController.releaseRecorder while mRuntime.f (isRecording) is true */
+                    size_t pos_rr = 0;
+                    if (ins == 1 && regs >= 4 && clen >= 20 &&
+                        dex_meth_shorty_eq(dex, dlen, &dv, midx, "V") &&
+                        dex_code_has_str(code, clen, sid_rel_rec, &pos_rr) && pos_rr == 4 &&
+                        code[0] == 0x1a && code[1] == 0x00) {
+                        size_t q_log = 4 + dex_insn_step(code, clen, 4);
+                        size_t be = q_log + 6;
+                        uint16_t v_this = regs - 1;
+                        if (v_this < 16 && q_log + 6 <= clen &&
+                            code[q_log] == 0x71 && code[q_log + 1] == 0x20 &&
+                            be + 4 <= clen && code[be] == 0x54 && (code[be + 1] & 0x0Fu) == 0 &&
+                            !dex_branch_inside(code, clen, 0, be) &&
+                            !dex_range_in_try(dex, dlen, coff, tries, clen, 0, be)) {
+                            uint16_t rel_u = (uint16_t)((be - 8) / 2);
+                            code[0] = 0x54; code[1] = (uint8_t)(v_this << 4);
+                            wr16(code + 2, (uint16_t)fid_rc_f);
+                            code[4] = 0x55; code[5] = 0x00;
+                            wr16(code + 6, (uint16_t)fid_rt_f);
+                            code[8] = 0x38; code[9] = 0x00;
+                            wr16(code + 10, rel_u);
+                            code[12] = 0x0e; code[13] = 0x00;
+                            if (be > 14) memset(code + 14, 0, be - 14);
                             edits++;
                         }
                     }
@@ -1817,6 +2848,7 @@ static int apply_bitrate_and_24fps_patches(uint8_t *dex, size_t dlen) {
     }
     return edits;
 }
+
 
 /* Unlock Pro Photo RAW (item 237) & 8-bit Video Log UI/gate + TonemapCurve ZoomManager hook. */
 static int apply_raw_log_patches(uint8_t *dex, size_t dlen, int *out_zlog_hooked) {
@@ -2007,6 +3039,7 @@ static int apply_raw_log_patches(uint8_t *dex, size_t dlen, int *out_zlog_hooked
     }
     return edits;
 }
+
 
 /* Emit `Class.forName("ZoomManager").getMethod("apply", Object.class).invoke(null, v_arg)`.
  * Uses 5 scratch regs (r_cls, r_one, r_zero, r_arr, r_tmp), all < 16; v_arg < 16.
@@ -2254,6 +3287,7 @@ static int apply_opengate_patches(uint8_t *dex, size_t dlen, int *out_zm_hooked)
     return edits;
 }
 
+
 /* ProGuard-independent dynamic DEX patcher (HyperOS 4, Universal Leica & native MiuiCam).
  * Preserves native AlgoUp / LocalParallel while fixing SAT roleId, VideoSAT/PhotoSAT,
  * ZoomManager smoother trampoline, ZoomRatioToggleView AnimatorSet, Garnet quick-zoom buttons,
@@ -2454,7 +3488,7 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
                         }
                     }
                 }
-                /* 15. Universal com.mi.device.Garnet 5 zoom buttons [0.6x, 1x, 3x, 5x, 10x] */
+                /* 15. Universal com.mi.device.Garnet 5 zoom buttons [0.6x, 1x, 2x, 5x, 10x] */
                 if (is_garnet && tries == 0 && regs >= 6 && clen == 116 &&
                     code[0] == 0x22 && code[1] == 0x05 && code[4] == 0x70 && code[5] == 0x10 &&
                     code[10] == 0x14 && code[11] == 0x00 &&
@@ -2472,7 +3506,7 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
                         0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x00, 0x00, 0x0c, 0x00,
                         0x15, 0x01, 0x80, 0x3f,
                         0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x01, 0x00, 0x0c, 0x01,
-                        0x15, 0x02, 0x40, 0x40,
+                        0x15, 0x02, 0x00, 0x40,
                         0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x02, 0x00, 0x0c, 0x02,
                         0x15, 0x03, 0xa0, 0x40,
                         0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x03, 0x00, 0x0c, 0x03,
@@ -2591,8 +3625,19 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
     edits += apply_opengate_patches(dex, dlen, out_smoother_hooked);
     /* 18. Smart Bitrate passthrough (SDR vs LOG) + Optional 24fps Cinema Cadence */
     edits += apply_bitrate_and_24fps_patches(dex, dlen);
+    /* 19. Rear <-> Front Camera Switch during Active Video Recording */
+    edits += apply_video_flip_patches(dex, dlen, out_smoother_hooked);
+    /* 20. Unlock Video (FHD60 / single-lens) 6.0x digital zoom cap -> 10.0x */
+    edits += apply_video_zoom_10x_patch(dex, dlen);
+    /* 21. Keep multi-stop SAT zoom buttons visible in FHD60 during recording */
+    edits += apply_fhd60_zoom_buttons_patch(dex, dlen);
+    /* 22. Disable 0.6x UltraWide in FHD60 ("6,60") while keeping 1x/3x/5x/10x */
+    edits += apply_fhd60_disable_uw_patch(dex, dlen);
+    /* 23. Unlock 1080p60 on Front camera */
+    edits += apply_front_60fps_patch(dex, dlen);
     return edits;
 }
+
 
 /* =========================================================================
  * 7. ZIP / APK Patcher & 4-Byte Aligned STORED classesN.dex Injector
@@ -2772,7 +3817,12 @@ static int cmd_patch_apk(const char *src, const char *dst) {
         int re = apply_raw_log_patches(dex, ze.csz, &smoother_hooked);
         int og = apply_opengate_patches(dex, ze.csz, &smoother_hooked);
         int br = apply_bitrate_and_24fps_patches(dex, ze.csz);
-        int e = pe + me + se + oe + re + og + br;
+        int vf = apply_video_flip_patches(dex, ze.csz, &smoother_hooked);
+        int zx = apply_video_zoom_10x_patch(dex, ze.csz);
+        int fz = apply_fhd60_zoom_buttons_patch(dex, ze.csz);
+        fz += apply_fhd60_disable_uw_patch(dex, ze.csz);
+        fz += apply_front_60fps_patch(dex, ze.csz);
+        int e = pe + me + se + oe + re + og + br + vf + zx + fz;
         if (find_bytes(dex, ze.csz, RULE_BLOB + DEX_A0_TRAMPOLINE_OFF, 20, 0) != (size_t)-1) {
             smoother_hooked = 1;
         }
