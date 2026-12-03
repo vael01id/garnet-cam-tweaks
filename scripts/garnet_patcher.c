@@ -874,6 +874,26 @@ static int patch_hal_camera_qcom(uint8_t *buf, size_t sz) {
             edits++;
         }
     }
+    /* Titan640 (SM7435 / garnet) IPELTM151CalculateSetting pre-CalcHW hook (0x996a98):
+     * dark_boost(+0x19c) *= 1.15f (<=2.5f), bright_suppress(+0x1a0) *= 1.25f (<=2.5f),
+     * lce_strength(+0x1a4) *= 0.72f (softens stock 1.30f LCE -> ~0.94f). Touches only valid x22 struct. */
+    size_t ltm_pos = 0;
+    if (find_unique(buf, sz, LTM151_HOOK_CTX, sizeof(LTM151_HOOK_CTX), &ltm_pos) == 1 &&
+        (ltm_pos & 3) == 0 && is_in_rx_seg(buf, sz, ltm_pos, sizeof(LTM151_HOOK_CTX))) {
+        uint64_t hook_pc = ltm_pos + 16, cave = 0;
+        if (alloc_rx_cave_for(buf, sz, hook_pc, 16, 0x60, &cave) == 0) {
+            static const uint32_t ltm151_cave[20] = {
+                0x1e209002u, 0xbd419ec0u, 0x52866669u, 0x72a7f269u, 0x1e270121u,
+                0x1e210800u, 0x1e225800u, 0xbd019ec0u, 0xbd41a2c0u, 0x1e2e9001u,
+                0x1e210800u, 0x1e225800u, 0xbd01a2c0u, 0xbd41a6c0u, 0x528a3d89u,
+                0x72a7e709u, 0x1e270121u, 0x1e210800u, 0xbd01a6c0u, 0xf9448708u
+            };
+            for (int i = 0; i < 20; i++) wr32(buf + cave + (uint64_t)i * 4, ltm151_cave[i]);
+            wr32(buf + cave + 80, arm64_b(cave + 80, hook_pc + 4, 0));
+            wr32(buf + hook_pc, arm64_b(hook_pc, cave, 0));
+            edits++;
+        }
+    }
     return edits;
 }
 
@@ -1013,6 +1033,12 @@ static int patch_hal_chi_override(uint8_t *buf, size_t sz) {
     if (find_unique(buf, sz, CHI_IPA_25FPS_CTX, sizeof(CHI_IPA_25FPS_CTX), &ipa_pos) == 1 &&
         (ipa_pos & 3) == 0 && is_in_rx_seg(buf, sz, ipa_pos, sizeof(CHI_IPA_25FPS_CTX))) {
         memcpy(buf + ipa_pos, CHI_IPA_30FPS_REP, sizeof(CHI_IPA_30FPS_REP));
+        edits++;
+    }
+    size_t ipa2_pos = 0;
+    if (find_unique(buf, sz, CHI_IPA2_25FPS_CTX, sizeof(CHI_IPA2_25FPS_CTX), &ipa2_pos) == 1 &&
+        (ipa2_pos & 3) == 0 && is_in_rx_seg(buf, sz, ipa2_pos, sizeof(CHI_IPA2_25FPS_CTX))) {
+        memcpy(buf + ipa2_pos + 12, CHI_IPA2_60FPS_REP, sizeof(CHI_IPA2_60FPS_REP));
         edits++;
     }
     /* Route <=30fps 16:9 Video Wide(0)/UW(2) to matching-width 4:3 30fps mode (Open Gate IQ/color/NR) */
