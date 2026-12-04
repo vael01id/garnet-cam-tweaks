@@ -24,7 +24,7 @@ mkdir -p "$MODPATH/apk/empty_oat"
 
 LOG="$MODPATH/patch.log"
 : > "$LOG"
-echo "=== Garnet Cam Tweaks v2.3.0 install ($(date 2>/dev/null || true)) ===" >> "$LOG"
+echo "=== Garnet Cam Tweaks v2.3.1 install ($(date 2>/dev/null || true)) ===" >> "$LOG"
 echo "ROM: $(getprop ro.build.fingerprint)" >> "$LOG"
 
 file_stamp() {
@@ -86,15 +86,22 @@ else
   patch_vendor_file tuned ultra            /vendor/lib64/camera/com.qti.tuned.garnet_ofilm_imx355_ultra_global_ii.bin "$MODPATH/patched_vendor/lib64/camera/com.qti.tuned.garnet_ofilm_imx355_ultra_global_ii.bin"
 fi
 
+APK_PATCH_CMD="patch-apk"
+if [ ! -d /my_product ] && [ ! -d /mi_ext ] && [ ! -f /system_ext/lib64/libcsextimpl.so ] && \
+   [ ! -d /system_ext/priv-app/MiuiSystemUI ] && [ ! -d /product/priv-app/MiuiSystemUI ] && \
+   [ ! -d /system/priv-app/MiuiSystemUI ]; then
+  APK_PATCH_CMD="patch-apk-direct"
+fi
+
 CAM_APK="$(pm path com.android.camera 2>/dev/null | head -n 1 | sed 's/^package://')"
 if [ -n "$CAM_APK" ] && [ -f "$CAM_APK" ]; then
   if grep -qs " $CAM_APK " /proc/mounts 2>/dev/null; then
     ui_print "- Camera APK currently mounted: will auto-patch cleanly after reboot"
     echo "[DEFER] Camera APK currently bind-mounted; service.sh will patch after reboot" >> "$LOG"
   else
-    ui_print "- Checking MIUI/Leica Camera APK..."
-    if "$PATCHER" patch-apk "$CAM_APK" "$MODPATH/apk/camera_patched.apk" >> "$LOG" 2>&1 && [ -f "$MODPATH/apk/camera_patched.apk" ]; then
-      file_stamp "$CAM_APK" > "$MODPATH/apk/.src_stamp"
+    ui_print "- Checking MIUI/Leica Camera APK ($APK_PATCH_CMD)..."
+    if "$PATCHER" "$APK_PATCH_CMD" "$CAM_APK" "$MODPATH/apk/camera_patched.apk" >> "$LOG" 2>&1 && [ -f "$MODPATH/apk/camera_patched.apk" ]; then
+      printf '%s:%s\n' "$(file_stamp "$CAM_APK")" "$APK_PATCH_CMD" > "$MODPATH/apk/.src_stamp"
       ui_print "  [OK] MIUI/Leica Camera APK patched"
     else
       rm -f "$MODPATH/apk/camera_patched.apk" "$MODPATH/apk/.src_stamp"

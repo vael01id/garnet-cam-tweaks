@@ -14,7 +14,7 @@ Universal, Magisk / KernelSU / APatch camera module for **Poco X6 5G / Redmi Not
 - **Built-in Smooth Zoom:** Per-VSync symmetric log-space zoom smoother with smoothstep soft-start on both Zoom IN and Zoom OUT, gentle `0.6x ↔ 1x` lens handoff from any zoom level, and instant 1:1 pinch-to-zoom.
 - **Zoomed Photo OIS Fix:** Keeps Main camera OIS active when zooming past `1.0x` in Photo mode.
 - **Pro Mode 10-bit RAW & Stability:** Unlocks 10-bit `.dng` RAW capture in Pro Photo on OOS16, HyperOS, and Universal Leica, and fixes resolution-switch crash in Pro Video.
-- **OOS16 Pro & Flash Fix:** Fixes black output on Pro JPG, Flash ON, and Torch captures on OxygenOS 16 ports.
+- **OOS16 & AOSP Universal Leica Photo Fixes:** Fixes black output on Pro JPG, Flash ON, and Torch captures on OxygenOS 16 ports, and automatically routes Universal Leica on AOSP custom ROMs (`patch-apk-direct`) to direct-HAL JPEG (fixing `qdgralloc` NV21 ↔ MIVI/`cameraId 5` NV12 blue/orange & red/purple chroma swap while keeping native MIVI intact on HyperOS 1–4).
 - **Canon Log Video (`Pro Video`):** Unlocks Video Log across `720p`, `1080p 24/30/60fps`, `4K 24/30fps`, and **3.3K Open Gate** on all lenses using the official **Canon Log (`C-Log 1`)** curve (`7.3%–100% IRE`, artifact-free highlights, muted Log saturation, sharpening disabled).
 - **3.3K Open Gate (`3280×2464` 4:3, 24/30fps):** Dedicated `"Open Gate"` toggle in the top menu for both **Video** and **Pro Video (LOG)** with WYSIWYG 4:3 viewfinder, full `4624×3472` / `3264×2448` sensor readout, active EIS, full `0.6x–10x` lens switching, and locked `30fps` default (or optional `24fps`, bypassing Qualcomm IPA's `25fps` thermal clamp).
 - **Upgraded 16:9 Video IQ (`1080p24/30` & `4K24/30`):** Universally routes `<=30fps` 16:9 Video on Wide (`ov64b40` / `s5khp3`) and UltraWide (`imx355`) to their matching-width full `4:3` sensor modes — delivering the exact same sharp detail, rich non-pale color pipeline, and clean noise reduction as Open Gate/Photo while keeping `1080p60`, EIS, and `0.6x–10x` lens switching intact.
@@ -32,7 +32,7 @@ Universal, Magisk / KernelSU / APatch camera module for **Poco X6 5G / Redmi Not
 - **Grade:** Pull Exposure down `~-1.4` to `-2.4` stops as needed and add `+15–25%` saturation to taste.
 
 ## Installation
-1. Download `garnet-cam-tweaks-v2.3.0.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
+1. Download `garnet-cam-tweaks-v2.3.1.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
 2. If you use **Klee Zoom Mod** (LSPosed / Vector), remove `com.android.camera` from its scope.
 3. Flash in Magisk / KernelSU / APatch and reboot.
 4. Optional: check `/data/adb/modules/garnet_oos16_uw_fix/patch.log` to verify patch status.

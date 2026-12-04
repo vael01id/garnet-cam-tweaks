@@ -1,6 +1,6 @@
 id=garnet_oos16_uw_fix
 name=Garnet Cam Tweaks
-version=v2.3.0
-versionCode=2300
+version=v2.3.1
+versionCode=2301
 author=Vael
-description=Universal camera tweaks for garnet (OOS16, HyperOS, AOSP): 3.3K Open Gate 4:3 (24/30fps), full 4:3 sensor readout for 16:9 Video, 4K24/4K30/1080p24/1080p60 Gyro EIS, locked 1080p60 & 42C thermal FPS fix, seamless Rear/Front flip video stitcher, unlocked Front 60FPS, 10x FHD60 zoom (UW disabled at 60fps), [0.6x, 1x, 2x, 5x, 10x] quick-zoom buttons, LTM151 DR, smart SDR/Canon Log bitrate split, UW Chroma NR, symmetric smooth zoom, zoomed OIS fix, Pro 10-bit RAW, OOS16 Pro/Flash fix, calibrated colors & full 0.6x LDC.
+description=Universal camera tweaks for garnet (OOS16, HyperOS, AOSP): AOSP Universal Leica direct-HAL photo color fix (fixes NV12/NV21 blue-orange/red-purple swap & Pro/Flash JPG), 3.3K Open Gate 4:3 (24/30fps), full 4:3 sensor readout for 16:9 Video, 4K24/4K30/1080p24/1080p60 Gyro EIS, locked 1080p60 & 42C thermal FPS fix, seamless Rear/Front flip video stitcher, unlocked Front 60FPS, 10x FHD60 zoom (UW disabled at 60fps), [0.6x, 1x, 2x, 5x, 10x] quick-zoom buttons, LTM151 DR, smart SDR/Canon Log bitrate split, UW Chroma NR, symmetric smooth zoom, zoomed OIS fix, Pro 10-bit RAW, OOS16 Pro/Flash fix, calibrated colors & full 0.6x LDC.

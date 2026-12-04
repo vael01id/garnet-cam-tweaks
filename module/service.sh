@@ -12,7 +12,7 @@ while [ "$(getprop sys.boot_completed)" != "1" ]; do
 done
 sleep 3
 
-echo "=== Garnet Cam Tweaks v2.3.0 post-boot ($(date 2>/dev/null || true)) ===" >> "$LOG"
+echo "=== Garnet Cam Tweaks v2.3.1 post-boot ($(date 2>/dev/null || true)) ===" >> "$LOG"
 chmod 0755 "$PATCHER" 2>/dev/null || true
 
 RESETPROP="$(command -v resetprop 2>/dev/null || true)"
@@ -150,15 +150,24 @@ while ! pm path android >/dev/null 2>&1 && [ "$TRIES" -lt 10 ]; do
   TRIES=$((TRIES + 1))
 done
 
+# AOSP custom ROMs (non-OOS16, non-HyperOS) hit qdgralloc NV21 <-> MIVI/cameraId 5 NV12 U/V swap;
+# route Universal Leica to direct-HAL JPEG while keeping native MIVI intact on HyperOS 1/2/3/4.
+APK_PATCH_CMD="patch-apk"
+if [ ! -d /my_product ] && [ ! -d /mi_ext ] && [ ! -f /system_ext/lib64/libcsextimpl.so ] && \
+   [ ! -d /system_ext/priv-app/MiuiSystemUI ] && [ ! -d /product/priv-app/MiuiSystemUI ] && \
+   [ ! -d /system/priv-app/MiuiSystemUI ]; then
+  APK_PATCH_CMD="patch-apk-direct"
+fi
+
 CAM_APK="$(pm path com.android.camera 2>/dev/null | head -n 1 | sed 's/^package://')"
 if [ -n "$CAM_APK" ] && [ -f "$CAM_APK" ] && ! is_mounted "$CAM_APK"; then
   CAM_DIR="$(dirname "$CAM_APK")"
   mkdir -p "$MODDIR/apk/empty_oat"
-  CUR_STAMP="$(file_stamp "$CAM_APK")"
+  CUR_STAMP="$(file_stamp "$CAM_APK"):$APK_PATCH_CMD"
   OLD_STAMP="$(cat "$MODDIR/apk/.src_stamp" 2>/dev/null || true)"
 
   if [ ! -f "$MODDIR/apk/camera_patched.apk" ] || [ "$CUR_STAMP" != "$OLD_STAMP" ]; then
-    if "$PATCHER" patch-apk "$CAM_APK" "$MODDIR/apk/camera_patched.apk.tmp" >> "$LOG" 2>&1 && [ -f "$MODDIR/apk/camera_patched.apk.tmp" ]; then
+    if "$PATCHER" "$APK_PATCH_CMD" "$CAM_APK" "$MODDIR/apk/camera_patched.apk.tmp" >> "$LOG" 2>&1 && [ -f "$MODDIR/apk/camera_patched.apk.tmp" ]; then
       mv -f "$MODDIR/apk/camera_patched.apk.tmp" "$MODDIR/apk/camera_patched.apk"
       printf '%s\n' "$CUR_STAMP" > "$MODDIR/apk/.src_stamp"
     else

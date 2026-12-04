@@ -14,7 +14,8 @@
  *   garnet_patcher patch-camx  <src_or_dash> <dst>
  *   garnet_patcher patch-hal   <camera_qcom|chi_override|mcreprocrt|feature2_generic> <src> <dst>
  *   garnet_patcher patch-tuned <wide|ultra> <src.bin> <dst.bin>
- *   garnet_patcher patch-apk   <src.apk> <dst.apk>
+ *   garnet_patcher patch-apk        <src.apk> <dst.apk>
+ *   garnet_patcher patch-apk-direct <src.apk> <dst.apk>  (AOSP direct-HAL JPEG fix)
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -1450,6 +1451,35 @@ static int dex_is_xor_device_cls(const uint8_t *dex, size_t dlen, const DexView 
         idx++;
     }
     return (p == end && idx == elen);
+}
+
+/* Match Xiaomi single-key XOR-obfuscated com.mi.device.* prefix (e.g. "com.mi.device."). */
+static int dex_is_xor_device_prefix(const uint8_t *dex, size_t dlen, const DexView *dv,
+                                    uint32_t csidx, const char *prefix) {
+    size_t len = 0;
+    const uint8_t *s = dex_get_str(dex, dlen, dv, csidx, &len);
+    size_t plen = xstrlen(prefix);
+    if (!s || len <= plen + 2 || s[0] != 'L' || s[len - 1] != ';') return 0;
+    size_t p = 1, end = len - 1, idx = 0;
+    uint16_t key = 0;
+    while (p < end && idx < plen) {
+        uint16_t cp = 0;
+        uint8_t b0 = s[p++];
+        if (b0 < 0x80u) {
+            cp = b0;
+        } else if ((b0 & 0xE0u) == 0xC0u && p < end) {
+            cp = (uint16_t)(((b0 & 0x1Fu) << 6) | (s[p++] & 0x3Fu));
+        } else if ((b0 & 0xF0u) == 0xE0u && p + 1 < end) {
+            uint8_t b1 = s[p++], b2 = s[p++];
+            cp = (uint16_t)(((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu));
+        } else {
+            return 0;
+        }
+        if (idx == 0) key = cp ^ (uint16_t)(uint8_t)prefix[0];
+        if ((cp ^ key) != (uint16_t)(uint8_t)prefix[idx]) return 0;
+        idx++;
+    }
+    return (idx == plen);
 }
 
 static const uint8_t *dex_class_type_str(const uint8_t *dex, size_t dlen, const DexView *dv,
@@ -3638,6 +3668,227 @@ static int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, in
     return edits;
 }
 
+/* Discover ProGuard-obfuscated Common->isSupportLocalParallel & Common->isSupportAlgoUp names. */
+static void dex_discover_aosp_direct_methods(const uint8_t *dex, size_t dlen,
+                                             char lp_name[16], char au_name[16]) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return;
+    uint32_t s_no_algoup = dex_find_str_id(dex, dlen, &dv, "This device does not support Algo up, do nothing.");
+    uint32_t s_par_pref  = dex_find_str_id(dex, dlen, &dv, "pref_camera_parallel_process_enable_key");
+    uint32_t s_sat_pref  = dex_find_str_id(dex, dlen, &dv, "pref_camera_dual_sat_enable_key");
+    if (s_no_algoup == 0xFFFFFFFFu && s_par_pref == 0xFFFFFFFFu && s_sat_pref == 0xFFFFFFFFu) return;
+
+    for (uint32_t ci = 0; ci < dv.cls_sz; ci++) {
+        size_t co = (size_t)dv.cls_off + (size_t)ci * 32;
+        if (co + 32 > dlen) break;
+        uint32_t cdata = rd32(dex + co + 24);
+        if (!cdata) continue;
+        size_t p = cdata;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        for (int grp = 0; grp < 2; grp++) {
+            uint32_t cnt = (grp == 0) ? dm : vm;
+            for (uint32_t k = 0; k < cnt; k++) {
+                read_uleb128(dex, dlen, &p);
+                read_uleb128(dex, dlen, &p);
+                uint32_t coff = read_uleb128(dex, dlen, &p);
+                if (!coff || (size_t)coff + 16 > dlen) continue;
+                size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+                if (clen == 0 || clen > 180 || (size_t)coff + 16 + clen > dlen) continue;
+                const uint8_t *code = dex + coff + 16;
+                int want_lp = (!lp_name[0] &&
+                    (dex_code_has_str(code, clen, s_no_algoup, (size_t *)0) ||
+                     (clen <= 100 && dex_code_has_str(code, clen, s_par_pref, (size_t *)0))));
+                int want_au = (!au_name[0] && clen <= 160 &&
+                    dex_code_has_str(code, clen, s_sat_pref, (size_t *)0));
+                if (!want_lp && !want_au) continue;
+                for (size_t i = 0; i < clen; ) {
+                    size_t st = dex_insn_step(code, clen, i);
+                    if (st == 0 || i + st > clen) break;
+                    if (code[i] == 0x6e && st == 6) {
+                        uint16_t mid = rd16(code + i + 2);
+                        if (mid < dv.meth_cnt && dex_meth_shorty_eq(dex, dlen, &dv, mid, "Z")) {
+                            size_t mo = (size_t)dv.meth_off + (size_t)mid * 8;
+                            uint16_t mtid = rd16(dex + mo);
+                            if (mtid < dv.type_cnt) {
+                                uint32_t csid = rd32(dex + dv.type_off + (size_t)mtid * 4);
+                                if (dex_is_xor_device_cls(dex, dlen, &dv, csid, "com.mi.device.common.Common")) {
+                                    size_t nlen = 0;
+                                    const uint8_t *nm = dex_get_str(dex, dlen, &dv, rd32(dex + mo + 4), &nlen);
+                                    if (nm && nlen > 0 && nlen < 15) {
+                                        if (want_lp && !lp_name[0]) { memcpy(lp_name, nm, nlen); lp_name[nlen] = 0; }
+                                        if (want_au && !au_name[0]) { memcpy(au_name, nm, nlen); au_name[nlen] = 0; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    i += st;
+                }
+            }
+        }
+    }
+}
+
+/* AOSP Universal Leica direct-HAL JPEG fix (bypasses qdgralloc NV21 <-> MIVI/cameraId 5 NV12 swap):
+ * 1) Disable AlgoUp & LocalParallel across com.mi.device.* (Common + Garnet/subclasses)
+ * 2) MiCamera2ShotStill: TEMPLATE_STILL_CAPTURE -> TEMPLATE_PREVIEW (fixes black Pro/Flash JPG)
+ * 3) applySettingsForCapture: NOP applyZsl call (prevents TEMPLATE_PREVIEW capture stall) */
+static int apply_aosp_direct_jpeg_patches(uint8_t *dex, size_t dlen,
+                                          const char *lp_name, const char *au_name) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+    int edits = 0;
+
+    uint32_t s_shot_still = dex_find_str_id(dex, dlen, &dv, "MiCamera2ShotStill");
+    uint32_t s_par_size   = dex_find_str_id(dex, dlen, &dv, "parallel size=");
+    uint32_t s_remosaic   = dex_find_str_id(dex, dlen, &dv, "enable remosaic capture hint");
+    uint32_t s_apply_zsl  = dex_find_str_id(dex, dlen, &dv, "applyZsl(): ");
+    uint32_t s_cap_zsl    = dex_find_str_id(dex, dlen, &dv, "applySettingsForCapture: mtk needScreenLight, applyZsl false");
+    uint32_t s_mivi_rnd   = dex_find_str_id(dex, dlen, &dv, "applyMIVIRenderType: ");
+
+    /* Locate applyZsl static helper (shorty VLL, logs "applyZsl(): ") if present in this DEX */
+    uint32_t zsl_mid = 0xFFFFFFFFu;
+    int zsl_cnt = 0;
+    if (s_apply_zsl != 0xFFFFFFFFu) {
+        for (uint32_t ci = 0; ci < dv.cls_sz; ci++) {
+            size_t co = (size_t)dv.cls_off + (size_t)ci * 32;
+            if (co + 32 > dlen) break;
+            uint32_t cdata = rd32(dex + co + 24);
+            if (!cdata) continue;
+            size_t p = cdata;
+            uint32_t dm = 0, vm = 0;
+            dex_skip_fields(dex, dlen, &p, &dm, &vm);
+            for (int grp = 0; grp < 2; grp++) {
+                uint32_t cnt = (grp == 0) ? dm : vm, midx = 0;
+                for (uint32_t k = 0; k < cnt; k++) {
+                    midx += read_uleb128(dex, dlen, &p);
+                    read_uleb128(dex, dlen, &p);
+                    uint32_t coff = read_uleb128(dex, dlen, &p);
+                    if (!coff || (size_t)coff + 16 > dlen) continue;
+                    size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+                    if (clen > 0 && clen <= 160 && (size_t)coff + 16 + clen <= dlen &&
+                        dex_meth_shorty_eq(dex, dlen, &dv, midx, "VLL") &&
+                        dex_code_has_str(dex + coff + 16, clen, s_apply_zsl, (size_t *)0)) {
+                        zsl_mid = midx; zsl_cnt++;
+                    }
+                }
+            }
+        }
+        if (zsl_cnt != 1) zsl_mid = 0xFFFFFFFFu;
+    }
+
+    size_t lp_len = lp_name[0] ? xstrlen(lp_name) : 0;
+    size_t au_len = au_name[0] ? xstrlen(au_name) : 0;
+
+    for (uint32_t ci = 0; ci < dv.cls_sz; ci++) {
+        size_t co = (size_t)dv.cls_off + (size_t)ci * 32;
+        if (co + 32 > dlen) break;
+        uint32_t cidx = rd32(dex + co);
+        uint32_t cdata = rd32(dex + co + 24);
+        if (!cdata || cidx >= dv.type_cnt) continue;
+        uint32_t csid = rd32(dex + dv.type_off + (size_t)cidx * 4);
+        int is_dev_cls = (lp_len || au_len) && dex_is_xor_device_prefix(dex, dlen, &dv, csid, "com.mi.device.");
+
+        /* Check if this class is MiCamera2ShotStill */
+        int is_shot_still = 0;
+        if (s_shot_still != 0xFFFFFFFFu) {
+            size_t ps = cdata;
+            uint32_t dms = 0, vms = 0;
+            dex_skip_fields(dex, dlen, &ps, &dms, &vms);
+            for (int grp = 0; grp < 2 && !is_shot_still; grp++) {
+                uint32_t cnt = (grp == 0) ? dms : vms;
+                for (uint32_t k = 0; k < cnt; k++) {
+                    read_uleb128(dex, dlen, &ps);
+                    read_uleb128(dex, dlen, &ps);
+                    uint32_t coff = read_uleb128(dex, dlen, &ps);
+                    if (!coff || (size_t)coff + 16 > dlen) continue;
+                    size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+                    if (clen > 0 && clen <= 10 && (size_t)coff + 16 + clen <= dlen &&
+                        dex_code_has_str(dex + coff + 16, clen, s_shot_still, (size_t *)0)) {
+                        is_shot_still = 1; break;
+                    }
+                }
+            }
+        }
+
+        size_t p = cdata;
+        uint32_t dm = 0, vm = 0;
+        dex_skip_fields(dex, dlen, &p, &dm, &vm);
+        for (int grp = 0; grp < 2; grp++) {
+            uint32_t cnt = (grp == 0) ? dm : vm, midx = 0;
+            for (uint32_t k = 0; k < cnt; k++) {
+                midx += read_uleb128(dex, dlen, &p);
+                read_uleb128(dex, dlen, &p);
+                uint32_t coff = read_uleb128(dex, dlen, &p);
+                if (!coff || (size_t)coff + 16 > dlen) continue;
+                size_t clen = (size_t)rd32(dex + coff + 12) * 2;
+                if (clen == 0 || (size_t)coff + 16 + clen > dlen) continue;
+                uint8_t *code = dex + coff + 16;
+
+                /* 1. Force AlgoUp & LocalParallel = false on com.mi.device.* */
+                if (is_dev_cls && dex_meth_shorty_eq(dex, dlen, &dv, midx, "Z")) {
+                    size_t mlen = 0;
+                    const uint8_t *mn = dex_method_name_str(dex, dlen, &dv, midx, &mlen);
+                    if (mn && ((lp_len && mlen == lp_len && memcmp(mn, lp_name, lp_len) == 0) ||
+                               (au_len && mlen == au_len && memcmp(mn, au_name, au_len) == 0))) {
+                        if (clen == 4 && code[0] == 0x12 && code[1] == 0x10 && code[2] == 0x0f && code[3] == 0x00) {
+                            code[1] = 0x00;
+                            edits++;
+                        } else if (clen == 6 && code[0] == 0x20 && code[4] == 0x0f && code[5] == 0x00) {
+                            static const uint8_t ret_false6[6] = {0x12, 0x00, 0x0f, 0x00, 0x00, 0x00};
+                            memcpy(code, ret_false6, 6);
+                            edits++;
+                        }
+                    }
+                }
+
+                /* 2. MiCamera2ShotStill: swap enum SHOT ("b") -> PREVIEW ("a") */
+                if (is_shot_still && clen >= 24 &&
+                    dex_code_has_str(code, clen, s_par_size, (size_t *)0) &&
+                    dex_code_has_str(code, clen, s_remosaic, (size_t *)0) &&
+                    code[0] == 0x54 && code[4] == 0x54 && code[8] == 0x62 && code[9] == 0x02 &&
+                    code[12] == 0x54 && code[16] == 0x54 && code[20] == 0x6e) {
+                    uint16_t fid_still = rd16(code + 10);
+                    if (fid_still < dv.fld_cnt) {
+                        size_t fo = (size_t)dv.fld_off + (size_t)fid_still * 8;
+                        uint16_t ft_cls = rd16(dex + fo);
+                        uint16_t ft_typ = rd16(dex + fo + 2);
+                        uint32_t ft_sid = rd32(dex + fo + 4);
+                        if (ft_cls == ft_typ && dex_str_eq(dex, dlen, &dv, ft_sid, "b")) {
+                            uint32_t prev_typ = 0xFFFFFFFFu;
+                            uint32_t fid_prev = dex_find_field_id(dex, dlen, &dv, ft_cls, "a", &prev_typ);
+                            if (fid_prev != 0xFFFFFFFFu && prev_typ == ft_cls) {
+                                wr16(code + 10, (uint16_t)fid_prev);
+                                edits++;
+                            }
+                        }
+                    }
+                }
+
+                /* 3. applySettingsForCapture: NOP applyZsl call to prevent TEMPLATE_PREVIEW stall */
+                if (zsl_mid != 0xFFFFFFFFu && clen >= 1000 &&
+                    (dex_code_has_str(code, clen, s_cap_zsl, (size_t *)0) ||
+                     dex_code_has_str(code, clen, s_mivi_rnd, (size_t *)0))) {
+                    for (size_t i = 0; i < clen; ) {
+                        size_t st = dex_insn_step(code, clen, i);
+                        if (st == 0 || i + st > clen) break;
+                        if (code[i] == 0x71 && st == 6 && rd16(code + i + 2) == zsl_mid &&
+                            i >= 8 && i + 14 <= clen &&
+                            code[i - 8] == 0x54 && code[i - 4] == 0x54 &&
+                            code[i + 6] == 0x54 && code[i + 10] == 0x54) {
+                            memset(code + i, 0, 6);
+                            edits++;
+                        }
+                        i += st;
+                    }
+                }
+            }
+        }
+    }
+    return edits;
+}
+
 
 /* =========================================================================
  * 7. ZIP / APK Patcher & 4-Byte Aligned STORED classesN.dex Injector
@@ -3786,7 +4037,7 @@ static int zip_write_with_stored_dex(const char *dst, const uint8_t *buf, size_t
     return rc;
 }
 
-static int cmd_patch_apk(const char *src, const char *dst) {
+static int cmd_patch_apk(const char *src, const char *dst, int aosp_direct) {
     size_t sz = 0;
     uint8_t *buf = read_file_all(src, &sz);
     if (!buf) { xputs(2, "ERR: cannot read APK\n"); return 1; }
@@ -3839,13 +4090,23 @@ static int cmd_patch_apk(const char *src, const char *dst) {
         free_buf(buf, sz + 4096);
         buf = read_file_all(src, &sz);
         if (!buf) { xputs(2, "ERR: cannot re-read APK\n"); return 1; }
-        int dyn_edits = 0, sat_anchors = 0, dyn_dex = 0, dyn_smoother = 0;
+        int dyn_edits = 0, sat_anchors = 0, dyn_dex = 0, dyn_smoother = 0, direct_edits = 0;
+        char lp_name[16], au_name[16];
+        lp_name[0] = 0; au_name[0] = 0;
+        if (aosp_direct) {
+            for (size_t pos = cd_off; zip_next_cd_entry(buf, sz, cd_end, pos, &ze); pos = ze.next_pos) {
+                if (!ze.is_stored_dex) continue;
+                dex_discover_aosp_direct_methods(buf + ze.doff, ze.csz, lp_name, au_name);
+            }
+        }
         for (size_t pos = cd_off; zip_next_cd_entry(buf, sz, cd_end, pos, &ze); pos = ze.next_pos) {
             if (!ze.is_stored_dex) continue;
             int e = apply_dex_dynamic(buf + ze.doff, ze.csz, &sat_anchors, &dyn_smoother);
-            if (e > 0) {
+            int de = aosp_direct ? apply_aosp_direct_jpeg_patches(buf + ze.doff, ze.csz, lp_name, au_name) : 0;
+            if (e + de > 0) {
                 dex_finalize_crc(buf, &ze);
-                dyn_edits += e;
+                dyn_edits += e + de;
+                direct_edits += de;
                 dyn_dex++;
             }
         }
@@ -3863,7 +4124,9 @@ static int cmd_patch_apk(const char *src, const char *dst) {
             free_buf(buf, sz + 4096);
             if (rc == -2) { xputs(2, "ERR: OOM injecting smoother DEX\n"); return 1; }
             if (rc != 0)  { xputs(2, "ERR: failed to write patched APK\n"); return 1; }
-            xputs(1, "[OK] patched APK (universal dynamic): "); xput_u32(1, (uint32_t)dyn_edits);
+            xputs(1, "[OK] patched APK (universal dynamic");
+            if (direct_edits > 0) { xputs(1, " + AOSP direct-JPEG:"); xput_u32(1, (uint32_t)direct_edits); }
+            xputs(1, "): "); xput_u32(1, (uint32_t)dyn_edits);
             xputs(1, " edits across "); xput_u32(1, (uint32_t)dyn_dex);
             xputs(1, " dex files + injected "); xputs(1, dname); xputs(1, " (ZoomManager smoother)\n");
             return 0;
@@ -3871,7 +4134,9 @@ static int cmd_patch_apk(const char *src, const char *dst) {
         int rc = write_file_all(dst, buf, sz);
         free_buf(buf, sz + 4096);
         if (rc != 0) { xputs(2, "ERR: failed to write patched APK\n"); return 1; }
-        xputs(1, "[OK] patched APK (universal dynamic): "); xput_u32(1, (uint32_t)dyn_edits);
+        xputs(1, "[OK] patched APK (universal dynamic");
+        if (direct_edits > 0) { xputs(1, " + AOSP direct-JPEG:"); xput_u32(1, (uint32_t)direct_edits); }
+        xputs(1, "): "); xput_u32(1, (uint32_t)dyn_edits);
         xputs(1, " edits across "); xput_u32(1, (uint32_t)dyn_dex); xputs(1, " dex files\n");
         return 0;
     }
@@ -3909,7 +4174,8 @@ static int main_c(int argc, char **argv) {
     if (xstrcmp(argv[1], "patch-camx") == 0 && argc == 4)  return cmd_patch_camx(argv[2], argv[3]);
     if (xstrcmp(argv[1], "patch-hal") == 0 && argc == 5)   return cmd_patch_hal(argv[2], argv[3], argv[4]);
     if (xstrcmp(argv[1], "patch-tuned") == 0 && argc == 5) return cmd_patch_tuned(argv[2], argv[3], argv[4]);
-    if (xstrcmp(argv[1], "patch-apk") == 0 && argc == 4)   return cmd_patch_apk(argv[2], argv[3]);
+    if (xstrcmp(argv[1], "patch-apk") == 0 && argc == 4)        return cmd_patch_apk(argv[2], argv[3], 0);
+    if (xstrcmp(argv[1], "patch-apk-direct") == 0 && argc == 4) return cmd_patch_apk(argv[2], argv[3], 1);
     xputs(2, "ERR: invalid arguments\n");
     return 2;
 }
