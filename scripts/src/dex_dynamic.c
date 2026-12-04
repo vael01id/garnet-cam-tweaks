@@ -1,0 +1,471 @@
+/*
+ * dex_dynamic.c — Tier-1 method rules, SAT LDC/OIS fixes, Tier-2 ProGuard-independent
+ *                 dynamic DEX patcher & AOSP VirtualCameraReprocessor UV-swap hook.
+ */
+#include "patcher.h"
+
+int apply_dex_meth_rules(uint8_t *dex, size_t dlen) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+
+    int edits = 0;
+    uint32_t last_ci = 0xFFFFFFFFu;
+    const uint8_t *cstr = (const uint8_t *)0;
+    size_t clen_str = 0;
+    DexMethodIter it;
+    DexMethod m;
+    dex_iter_init(&it, dex, dlen, &dv);
+    while (dex_iter_next(&it, &m)) {
+        if (m.ci != last_ci) {
+            last_ci = m.ci;
+            cstr = dex_class_type_str(dex, dlen, &dv, m.cidx, &clen_str);
+            int match_cls = 0;
+            if (cstr) {
+                for (size_t r = 0; r < ARRAY_LEN(DEX_METH_RULES); r++) {
+                    if (clen_str == DEX_METH_RULES[r].cls_len &&
+                        memcmp(cstr, RULE_BLOB + DEX_METH_RULES[r].cls_off, clen_str) == 0) {
+                        match_cls = 1; break;
+                    }
+                }
+            }
+            if (!match_cls) { dex_iter_skip_cls(&it); continue; }
+        }
+        size_t mlen = 0;
+        const uint8_t *mstr = dex_method_name_str(dex, dlen, &dv, m.midx, &mlen);
+        if (!mstr) continue;
+        for (size_t r = 0; r < ARRAY_LEN(DEX_METH_RULES); r++) {
+            if (clen_str == DEX_METH_RULES[r].cls_len && mlen == DEX_METH_RULES[r].mth_len &&
+                memcmp(cstr, RULE_BLOB + DEX_METH_RULES[r].cls_off, clen_str) == 0 &&
+                memcmp(mstr, RULE_BLOB + DEX_METH_RULES[r].mth_off, mlen) == 0) {
+                size_t off = (size_t)m.coff + 16 + DEX_METH_RULES[r].rel;
+                if (off + DEX_METH_RULES[r].len <= dlen &&
+                    memcmp(dex + off, RULE_BLOB + DEX_METH_RULES[r].exp_off, DEX_METH_RULES[r].len) == 0) {
+                    memcpy(dex + off, RULE_BLOB + DEX_METH_RULES[r].rep_off, DEX_METH_RULES[r].len);
+                    edits++;
+                }
+            }
+        }
+    }
+    return edits;
+}
+
+/* Bypass B0 vendor-tag availability gate before applySATUltraWideLDC(). */
+int apply_sat_uw_ldc_bypass(uint8_t *dex, size_t dlen) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+    uint32_t sid_m = dex_find_str_id(dex, dlen, &dv, "applySATUltraWideLDC");
+    if (sid_m == 0xFFFFFFFFu) return 0;
+
+    int edits = 0;
+    DexMethodIter it;
+    DexMethod m;
+    dex_iter_init(&it, dex, dlen, &dv);
+    while (dex_iter_next(&it, &m)) {
+        if (m.clen < 40) continue;
+        for (size_t j = 0; j + 40 <= m.clen; ) {
+            if (m.code[j] == 0x38 && m.code[j + 2] == 0x15 && m.code[j + 3] == 0x00 &&
+                m.code[j + 4] == 0x62 &&
+                m.code[j + 8] == 0x6e && m.code[j + 9] == 0x10 && m.code[j + 13] == 0x00 &&
+                m.code[j + 14] == 0x0c &&
+                m.code[j + 16] == 0x6e && m.code[j + 17] == 0x20 && m.code[j + 21] == 0x00 &&
+                m.code[j + 22] == 0x0a &&
+                m.code[j + 24] == 0x38 && m.code[j + 26] == 0x09 && m.code[j + 27] == 0x00 &&
+                m.code[j + 28] == 0x71 && m.code[j + 29] == 0x00 &&
+                m.code[j + 32] == 0x00 && m.code[j + 33] == 0x00 &&
+                m.code[j + 34] == 0x0c &&
+                m.code[j + 36] == 0x6e && m.code[j + 37] == 0x30) {
+                uint32_t mid = rd16(m.code + j + 38);
+                if (mid < dv.meth_cnt && (size_t)dv.meth_off + (size_t)mid * 8 + 8 <= dlen &&
+                    rd32(dex + dv.meth_off + (size_t)mid * 8 + 4) == sid_m) {
+                    memset(m.code + j + 24, 0, 4);
+                    edits++;
+                    j += 40;
+                    continue;
+                }
+            }
+            size_t step = dex_insn_step(m.code, m.clen, j);
+            if (!step) break;
+            j += step;
+        }
+    }
+    return edits;
+}
+
+/* Keep OIS enabled across all SAT zoom ratios > 1.0x. */
+int apply_sat_ois_zoom_fix(uint8_t *dex, size_t dlen) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+    uint32_t sid_ois = dex_find_str_id(dex, dlen, &dv, "isOISSupportedAfterZoom: ");
+    if (sid_ois == 0xFFFFFFFFu) return 0;
+
+    int edits = 0;
+    DexMethodIter it;
+    DexMethod m;
+    dex_iter_init(&it, dex, dlen, &dv);
+    while (dex_iter_next(&it, &m)) {
+        size_t spos = 0;
+        if (m.clen < 48 || !dex_code_has_str(m.code, m.clen, sid_ois, &spos)) continue;
+        for (size_t j = spos; j + 12 <= m.clen; ) {
+            if (m.code[j] == 0x15 && m.code[j + 2] == 0x80 && m.code[j + 3] == 0x3f &&
+                m.code[j + 4] == 0x2d && m.code[j + 8] == 0x3d &&
+                m.code[j + 10] == 0x08 && m.code[j + 11] == 0x00 &&
+                m.code[j + 1] == m.code[j + 7] && m.code[j + 5] == m.code[j + 9]) {
+                m.code[j + 8] = 0x29;
+                edits++;
+                break;
+            }
+            size_t step = dex_insn_step(m.code, m.clen, j);
+            if (!step) break;
+            j += step;
+        }
+    }
+    return edits;
+}
+
+/* ProGuard-independent dynamic DEX patcher (HyperOS 4, Universal Leica & native MiuiCam). */
+int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, int *out_smoother_hooked) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+    int edits = 0;
+
+    uint32_t sid_getsat  = dex_find_str_id(dex, dlen, &dv, "Warning: getSATCameraId(): #init() failed.");
+    uint32_t sid_hassat  = dex_find_str_id(dex, dlen, &dv, "Warning: hasSATCamera(): #init() failed.");
+    uint32_t sid_vsatdbg = dex_find_str_id(dex, dlen, &dv, "supportVideoSAT: debug prop force true");
+    uint32_t sid_satldc  = dex_find_str_id(dex, dlen, &dv, "setSATUltraWideLDC: ");
+    uint32_t sid_zm_upd  = dex_find_str_id(dex, dlen, &dv, "onZoomingActionUpdate(): changed from ");
+    uint32_t sid_zm_cls  = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_str_id(dex, dlen, &dv, "ZoomManager") : 0xFFFFFFFFu;
+    uint32_t sid_apply   = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_str_id(dex, dlen, &dv, "apply") : 0xFFFFFFFFu;
+    uint32_t mid_fValOf  = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/Float;", "valueOf", "LF") : 0xFFFFFFFFu;
+    uint32_t mid_iValOf  = (sid_zm_upd != 0xFFFFFFFFu) ? dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/Integer;", "valueOf", "LI") : 0xFFFFFFFFu;
+    DexReflIds rf;
+    int can_hook_zm = (sid_zm_upd != 0xFFFFFFFFu && sid_zm_cls < 0x10000u && sid_apply < 0x10000u &&
+                       mid_fValOf < 0x10000u && mid_iValOf < 0x10000u &&
+                       dex_find_refl_ids(dex, dlen, &dv, &rf));
+    uint32_t mid_uwldc = dex_find_meth_id(dex, dlen, &dv, "Lcom/android/camera2/compat/MiCameraCompatBaseImpl;", "applyUltraWideLDC");
+
+    uint32_t sharp_def_mid = 0xFFFFFFFFu, sat_cls_idx = 0xFFFFFFFFu;
+    uint16_t sat_dbg_fld = 0;
+    uint8_t  have_sat_dbg = 0;
+    uint32_t h0_coff = 0;
+    int h0_cnt = 0;
+
+    uint32_t last_ci = 0xFFFFFFFFu;
+    int is_cam2mod = 0, is_basemod = 0, is_zrtview = 0, is_dualadj = 0, is_garnet = 0;
+    DexMethodIter it;
+    DexMethod m;
+    dex_iter_init(&it, dex, dlen, &dv);
+    while (dex_iter_next(&it, &m)) {
+        if (m.ci != last_ci) {
+            last_ci = m.ci;
+            if ((size_t)dv.type_off + (size_t)m.cidx * 4 + 4 > dlen) { dex_iter_skip_cls(&it); continue; }
+            uint32_t csidx = rd32(dex + dv.type_off + (size_t)m.cidx * 4);
+            is_cam2mod = dex_str_eq(dex, dlen, &dv, csidx, "Lcom/android/camera/module/Camera2Module;");
+            is_basemod = dex_str_eq(dex, dlen, &dv, csidx, "Lcom/android/camera/module/BaseModule;");
+            is_zrtview = dex_str_eq(dex, dlen, &dv, csidx, "Lcom/android/camera/ui/zoom/ZoomRatioToggleView;");
+            is_dualadj = dex_str_eq(dex, dlen, &dv, csidx, "Lcom/android/camera/fragment/dual/FragmentDualCameraAdjust;");
+            is_garnet  = dex_is_xor_device_cls(dex, dlen, &dv, csidx, "com.mi.device.Garnet");
+        }
+        uint8_t *code = m.code;
+        size_t clen = m.clen;
+
+        /* 1. getSATCameraId(): roleId 60 -> 62 */
+        if (sid_getsat != 0xFFFFFFFFu && clen <= 256 && dex_code_has_str(code, clen, sid_getsat, 0)) {
+            for (size_t j = 0; j + 10 <= clen; j += 2) {
+                if (code[j] == 0x13 && code[j + 2] == 0x3c && code[j + 3] == 0x00 &&
+                    code[j + 4] == 0x6e && code[j + 5] == 0x30) {
+                    code[j + 2] = 0x3e;
+                    edits++; (*out_sat_anchors)++; break;
+                }
+            }
+        }
+        /* 2. hasSATCamera(): roleId 60 -> 62 */
+        if (sid_hassat != 0xFFFFFFFFu && clen <= 256 && dex_code_has_str(code, clen, sid_hassat, 0)) {
+            for (size_t j = 0; j + 10 <= clen; j += 2) {
+                if (code[j] == 0x13 && code[j + 2] == 0x3c && code[j + 3] == 0x00 &&
+                    code[j + 4] == 0x6e && code[j + 5] == 0x20) {
+                    code[j + 2] = 0x3e;
+                    edits++; (*out_sat_anchors)++; break;
+                }
+            }
+        }
+        /* 3. DataItemFeature.isSupportVideoSAT() -> true */
+        if (sid_vsatdbg != 0xFFFFFFFFu && clen >= 24 && clen <= 120 &&
+            code[0] == 0x60 && code[1] == 0x00 && dex_code_has_str(code, clen, sid_vsatdbg, 0)) {
+            sat_cls_idx = m.ci;
+            sat_dbg_fld = rd16(code + 2);
+            have_sat_dbg = 1;
+            code[0] = 0x12; code[1] = 0x10; code[2] = 0x0f; code[3] = 0x00;
+            edits++; (*out_sat_anchors)++;
+        }
+        /* 7a. Camera2Module.updateSharpness -> capture default sharpness static callee */
+        if (is_cam2mod && clen >= 24 && clen <= 80 && (size_t)dv.meth_off + (size_t)m.midx * 8 + 8 <= dlen) {
+            uint32_t mnidx = rd32(dex + dv.meth_off + (size_t)m.midx * 8 + 4);
+            if (dex_str_eq(dex, dlen, &dv, mnidx, "updateSharpness")) {
+                for (size_t j = 0; j < clen; ) {
+                    size_t st = dex_insn_step(code, clen, j);
+                    if (st == 0 || j + st > clen) break;
+                    if (code[j] == 0x71 && code[j + 1] == 0x10 && st == 6) {
+                        sharp_def_mid = rd16(code + j + 2); break;
+                    }
+                    j += st;
+                }
+            }
+        }
+        /* 9a. Candidate applyUltraWideLDC wrapper (len == 54) */
+        if (mid_uwldc != 0xFFFFFFFFu && clen == 54 &&
+            code[28] == 0x0a && code[30] == 0x38 && code[29] == code[31] &&
+            code[32] == 0x0b && code[33] == 0x00 && dex_code_has_invoke(code, clen, mid_uwldc, 0)) {
+            h0_coff = m.coff; h0_cnt++;
+        }
+        /* 10. BaseModule.updateUltraWideLDC: bypass B0 check */
+        if (is_basemod && sid_satldc != 0xFFFFFFFFu && (size_t)dv.meth_off + (size_t)m.midx * 8 + 8 <= dlen) {
+            uint32_t mnidx = rd32(dex + dv.meth_off + (size_t)m.midx * 8 + 4);
+            size_t spos = 0;
+            if (dex_str_eq(dex, dlen, &dv, mnidx, "updateUltraWideLDC") &&
+                dex_code_has_str(code, clen, sid_satldc, &spos) && spos >= 24) {
+                size_t lo = (spos > 64) ? (spos - 64) : 0;
+                for (size_t j = spos - 6; j >= lo; j -= 2) {
+                    if (code[j] == 0x0a && code[j + 1] == 0x00 &&
+                        code[j + 2] == 0x38 && code[j + 3] == 0x00 && code[j + 5] == 0x00) {
+                        memset(code + j + 2, 0, 4);
+                        edits++; break;
+                    }
+                    if (j < lo + 2) break;
+                }
+            }
+        }
+        /* 13. Universal ZoomManager (FI)Z smoother trampoline */
+        if (can_hook_zm && m.tries == 0 && m.ins == 3 && m.outs >= 3 && m.regs >= 6 && m.regs <= 255 &&
+            clen >= 200 && dex_meth_shorty_eq(dex, dlen, &dv, m.midx, "ZFI") &&
+            dex_code_has_str(code, clen, sid_zm_upd, 0) &&
+            code[0] == 0x08 && code[1] == 0x00 && code[2] == (uint8_t)(m.regs - 3) && code[3] == 0x00 &&
+            code[4] == 0x02 && code[5] == 0x01 && code[6] == (uint8_t)(m.regs - 1) && code[7] == 0x00) {
+            uint8_t p1_reg = (uint8_t)(m.regs - 2);
+            for (size_t j = 20; j + 90 <= clen && j <= 140; j += 2) {
+                if (code[j] == 0x22 && code[j + 4] == 0x1a && code[j + 8] == 0x70 && code[j + 9] == 0x20 &&
+                    code[j + 14] == 0x02 && code[j + 16] == p1_reg && code[j + 17] == 0x00 &&
+                    code[j + 24] == 0x1a && code[j + 80] == 0x1a &&
+                    rd16(code + j + 82) == (uint16_t)sid_zm_cls &&
+                    code[j + 84] == 0x71 && code[j + 85] == 0x30) {
+                    uint8_t vA = code[j + 1], vB = code[j + 5], vC = code[j + 25], vD = code[j + 81];
+                    if (code[j + 15] == vB &&
+                        vA >= 2 && vA < 16 && vB >= 2 && vB < 16 && vC >= 2 && vC < 16 && vD >= 2 && vD < 16 &&
+                        vA != vB && vA != vC && vA != vD && vB != vC && vB != vD && vC != vD) {
+                        uint8_t tr[82] = {
+                            0x1a, vD, (uint8_t)sid_zm_cls, (uint8_t)(sid_zm_cls >> 8),
+                            0x71, 0x10, (uint8_t)rf.mid_fn, (uint8_t)(rf.mid_fn >> 8), vD, 0x00,
+                            0x0c, vA,
+                            0x1a, vB, (uint8_t)sid_apply, (uint8_t)(sid_apply >> 8),
+                            0x1c, vC, (uint8_t)rf.tid_ob, (uint8_t)(rf.tid_ob >> 8),
+                            0x24, 0x30, (uint8_t)rf.tid_ca, (uint8_t)(rf.tid_ca >> 8), (uint8_t)(vC | (vC << 4)), vC,
+                            0x0c, vC,
+                            0x6e, 0x30, (uint8_t)rf.mid_gm, (uint8_t)(rf.mid_gm >> 8), (uint8_t)(vA | (vB << 4)), vC,
+                            0x0c, vA,
+                            0x77, 0x01, (uint8_t)mid_fValOf, (uint8_t)(mid_fValOf >> 8), p1_reg, 0x00,
+                            0x0c, vB,
+                            0x71, 0x10, (uint8_t)mid_iValOf, (uint8_t)(mid_iValOf >> 8), 0x01, 0x00,
+                            0x0c, vC,
+                            0x24, 0x30, (uint8_t)rf.tid_oa, (uint8_t)(rf.tid_oa >> 8), (uint8_t)(vB << 4), vC,
+                            0x0c, vB,
+                            0x12, vC,
+                            0x6e, 0x30, (uint8_t)rf.mid_in, (uint8_t)(rf.mid_in >> 8), (uint8_t)(vA | (vC << 4)), vB,
+                            0x0c, vA,
+                            0x38, vA, 0x04, 0x00,
+                            0x12, (uint8_t)(0x10u | vA),
+                            0x0f, vA,
+                            0x02, vB, p1_reg, 0x00
+                        };
+                        memcpy(code + j, tr, sizeof(tr));
+                        memset(code + j + sizeof(tr), 0, 90 - sizeof(tr));
+                        edits++;
+                        if (out_smoother_hooked) *out_smoother_hooked = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        /* 14. ZoomRatioToggleView AnimatorSet.setDuration 400L -> 0L */
+        if (is_zrtview && clen >= 16) {
+            for (size_t j = 0; j + 12 <= clen; j += 2) {
+                if (code[j] == 0x16 && code[j + 2] == 0x90 && code[j + 3] == 0x01 &&
+                    code[j + 4] == 0x6e && code[j + 5] == 0x30 &&
+                    code[j + 10] == 0x0e && code[j + 11] == 0x00) {
+                    code[j + 2] = 0x00; code[j + 3] = 0x00;
+                    edits++; break;
+                }
+            }
+        }
+        /* 15. com.mi.device.Garnet 5 zoom buttons [0.6x, 1x, 2x, 5x, 10x] */
+        if (is_garnet && m.tries == 0 && m.regs >= 6 && clen == 116 &&
+            code[0] == 0x22 && code[1] == 0x05 && code[4] == 0x70 && code[5] == 0x10 &&
+            code[10] == 0x14 && code[11] == 0x00 &&
+            code[12] == 0x9a && code[13] == 0x99 && code[14] == 0x19 && code[15] == 0x3f &&
+            code[16] == 0x71 && code[17] == 0x10 &&
+            code[60] == 0x24 && code[61] == 0x40 &&
+            code[68] == 0x13 && code[69] == 0x04 && code[70] == 0xa3 && code[71] == 0x00 &&
+            code[72] == 0x6e && code[73] == 0x30) {
+            uint16_t tid_sp = rd16(code + 2), mid_spi = rd16(code + 6);
+            uint16_t mid_fv = rd16(code + 18), tid_fa = rd16(code + 62), mid_spp = rd16(code + 74);
+            uint8_t btns[104] = {
+                0x22, 0x05, (uint8_t)tid_sp,  (uint8_t)(tid_sp >> 8),
+                0x70, 0x10, (uint8_t)mid_spi, (uint8_t)(mid_spi >> 8), 0x05, 0x00,
+                0x14, 0x00, 0x9a, 0x99, 0x19, 0x3f,
+                0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x00, 0x00, 0x0c, 0x00,
+                0x15, 0x01, 0x80, 0x3f,
+                0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x01, 0x00, 0x0c, 0x01,
+                0x15, 0x02, 0x00, 0x40,
+                0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x02, 0x00, 0x0c, 0x02,
+                0x15, 0x03, 0xa0, 0x40,
+                0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x03, 0x00, 0x0c, 0x03,
+                0x15, 0x04, 0x20, 0x41,
+                0x71, 0x10, (uint8_t)mid_fv,  (uint8_t)(mid_fv >> 8), 0x04, 0x00, 0x0c, 0x04,
+                0x24, 0x54, (uint8_t)tid_fa,  (uint8_t)(tid_fa >> 8), 0x10, 0x32, 0x0c, 0x00,
+                0x13, 0x01, 0xa3, 0x00,
+                0x6e, 0x30, (uint8_t)mid_spp, (uint8_t)(mid_spp >> 8), 0x15, 0x00,
+                0x13, 0x01, 0xa2, 0x00,
+                0x6e, 0x30, (uint8_t)mid_spp, (uint8_t)(mid_spp >> 8), 0x15, 0x00,
+                0x11, 0x05, 0x00, 0x00
+            };
+            memcpy(code, btns, sizeof(btns));
+            memset(code + sizeof(btns), 0, clen - sizeof(btns));
+            edits++;
+        }
+        /* 16. FragmentDualCameraAdjust.provideAnimateElement (100ms/150ms -> 500ms) */
+        if (is_dualadj && (size_t)dv.meth_off + (size_t)m.midx * 8 + 8 <= dlen) {
+            uint32_t mnidx = rd32(dex + dv.meth_off + (size_t)m.midx * 8 + 4);
+            if (dex_str_eq(dex, dlen, &dv, mnidx, "provideAnimateElement")) {
+                for (size_t j = 0; j < clen; ) {
+                    size_t st = dex_insn_step(code, clen, j);
+                    if (st == 0 || j + st > clen) break;
+                    if (code[j] == 0x16 && st == 4 &&
+                        ((code[j + 2] == 0x64 && code[j + 3] == 0x00) ||
+                         (code[j + 2] == 0x96 && code[j + 3] == 0x00))) {
+                        code[j + 2] = 0xf4; code[j + 3] = 0x01;
+                        edits++;
+                    }
+                    j += st;
+                }
+            }
+        }
+    }
+
+    if (h0_cnt == 1) {
+        memset(dex + h0_coff + 16 + 30, 0, 4);
+        edits++;
+    }
+
+    /* Pass 2: cross-method patches (isSupportSAT & default sharpness callee) */
+    if (have_sat_dbg && sat_cls_idx < dv.cls_sz) {
+        uint32_t sat_coff = 0;
+        int sat_cnt = 0;
+        dex_iter_init_cls(&it, dex, dlen, &dv, sat_cls_idx);
+        while (dex_iter_next(&it, &m)) {
+            if (m.clen == 34 && m.code[0] == 0x54 && m.code[4] == 0x6e &&
+                m.code[16] == 0x60 && m.code[17] == 0x01 && rd16(m.code + 18) == sat_dbg_fld) {
+                sat_coff = m.coff; sat_cnt++;
+            }
+        }
+        if (sat_cnt == 1) {
+            uint8_t *code = dex + sat_coff + 16;
+            code[0] = 0x12; code[1] = 0x10; code[2] = 0x0f; code[3] = 0x00;
+            edits++; (*out_sat_anchors)++;
+        }
+    }
+
+    if (sharp_def_mid != 0xFFFFFFFFu) {
+        size_t sclen = 0;
+        uint8_t *code = dex_find_method_code(dex, dlen, &dv, sharp_def_mid, &sclen);
+        if (code && sclen >= 16 &&
+            code[0] == 0x12 && code[1] == 0x10 && code[2] == 0x71 && code[3] == 0x10 &&
+            code[8] == 0x0c && code[9] == 0x01 && code[10] == 0x39 && code[11] == 0x04 &&
+            code[14] == 0x0f && code[15] == 0x00) {
+            static const uint8_t zret[8] = {0x12, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00};
+            memcpy(code, zret, sizeof(zret));
+            edits++;
+        }
+    }
+
+    edits += apply_pat_rules(dex, dlen, &DEX_PAT_RULES[DEX_DYNAMIC_COMMON_IDX], DEX_DYNAMIC_COMMON_CNT);
+    edits += apply_sat_uw_ldc_bypass(dex, dlen);
+    edits += apply_sat_ois_zoom_fix(dex, dlen);
+    edits += apply_raw_log_patches(dex, dlen, out_smoother_hooked);
+    edits += apply_opengate_patches(dex, dlen, out_smoother_hooked);
+    edits += apply_bitrate_and_24fps_patches(dex, dlen);
+    edits += apply_video_flip_patches(dex, dlen, out_smoother_hooked);
+    edits += apply_video_zoom_10x_patch(dex, dlen);
+    edits += apply_fhd60_zoom_buttons_patch(dex, dlen);
+    edits += apply_fhd60_disable_uw_patch(dex, dlen);
+    edits += apply_front_60fps_patch(dex, dlen);
+    return edits;
+}
+
+/* AOSP Universal Leica runtime UV-swap hook (VirtualCameraReprocessor.reprocessImage). */
+int apply_aosp_uv_swap_hook(uint8_t *dex, size_t dlen, int *hooked) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+
+    uint32_t tid_vcr = dex_find_type_id(dex, dlen, &dv, "Lcom/xiaomi/camera/imagecodec/impl/VirtualCameraReprocessor;");
+    if (tid_vcr == 0xFFFFFFFFu) return 0;
+    uint32_t sid_vcr = dex_find_str_id(dex, dlen, &dv, "VirtualCameraReprocessor");
+    uint32_t sid_ap  = dex_find_str_id(dex, dlen, &dv, "apply");
+    uint32_t mid_qi  = dex_find_meth_id_shorty(dex, dlen, &dv, "Landroid/media/ImageWriter;", "queueInputImage", "VL");
+    uint32_t fid_tag = dex_find_field_id(dex, dlen, &dv, tid_vcr, "TAG", (uint32_t *)0);
+    uint32_t fid_wr  = dex_find_field_id(dex, dlen, &dv, tid_vcr, "mReprocessImageWriter", (uint32_t *)0);
+    DexReflIds rf;
+    if (sid_vcr >= 0x10000u || sid_ap >= 0x10000u || mid_qi >= 0x10000u ||
+        fid_tag >= 0x10000u || fid_wr >= 0x10000u || !dex_find_refl_ids(dex, dlen, &dv, &rf)) {
+        return 0;
+    }
+
+    DexMethodIter it;
+    DexMethod m;
+    dex_iter_init(&it, dex, dlen, &dv);
+    while (dex_iter_next(&it, &m)) {
+        if (m.cidx != tid_vcr) { dex_iter_skip_cls(&it); continue; }
+        size_t nlen = 0;
+        const uint8_t *mn = dex_method_name_str(dex, dlen, &dv, m.midx, &nlen);
+        if (!mn || nlen != 14 || memcmp(mn, "reprocessImage", 14) != 0) continue;
+        if (!dex_meth_shorty_eq(dex, dlen, &dv, m.midx, "V")) continue;
+        if (m.regs < 6 || m.outs < 3 || m.clen < 64) continue;
+
+        for (size_t q = 0; q < m.clen; ) {
+            size_t st = dex_insn_step(m.code, m.clen, q);
+            if (st == 0 || q + st > m.clen) break;
+            if (m.code[q] == 0x6e && st == 6 && rd16(m.code + q + 2) == mid_qi &&
+                q >= 58 && m.code[q - 4] == 0x54 && rd16(m.code + q - 2) == fid_wr) {
+                uint8_t v_this = (uint8_t)((m.code[q - 3] >> 4) & 0x0Fu);
+                size_t log_start = (size_t)-1;
+                size_t scan_lo = (q > 80) ? (q - 80) : 0;
+                for (size_t j = 0; j < q; ) {
+                    size_t js = dex_insn_step(m.code, m.clen, j);
+                    if (js == 0 || j + js > q) break;
+                    if (j >= scan_lo && m.code[j] == 0x62 && js == 4 && rd16(m.code + j + 2) == fid_tag)
+                        log_start = j;
+                    j += js;
+                }
+                if (log_start != (size_t)-1 && q + 6 - log_start >= 54 && v_this == 1) {
+                    int linear = 1;
+                    for (size_t j = log_start; j < q; ) {
+                        size_t js = dex_insn_step(m.code, m.clen, j);
+                        if (js == 0 || j + js > q) { linear = 0; break; }
+                        uint8_t op = m.code[j];
+                        if ((op >= 0x0e && op <= 0x11) || (op >= 0x27 && op <= 0x3d)) { linear = 0; break; }
+                        j += js;
+                    }
+                    if (linear) {
+                        size_t span = (q + 6) - log_start;
+                        size_t w = write_zm_apply_refl(m.code + log_start, v_this, 2, 3, 0, 4, 5,
+                                                       (uint16_t)sid_vcr, 0, 0, (uint16_t)sid_ap, &rf);
+                        if (w <= span) {
+                            memset(m.code + log_start + w, 0, span - w);
+                            *hooked = 1;
+                            return 1;
+                        }
+                    }
+                }
+            }
+            q += st;
+        }
+    }
+    return 0;
+}

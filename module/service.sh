@@ -72,7 +72,7 @@ ensure_cam_prop persist.camera.privapp.list        "$PRIV_FALLBACK"
 ensure_cam_prop vendor.camera.aux.packagelist      "$AUX_FALLBACK"
 
 # 2. Ensure vendor files are cleanly patched from current stock & bind-mount post-boot
-mkdir -p "$MODDIR/patched_vendor/etc/camera" "$MODDIR/patched_vendor/lib64/hw" "$MODDIR/patched_vendor/lib64/camera/components" 2>/dev/null || true
+mkdir -p "$MODDIR/patched_vendor/etc/camera" "$MODDIR/patched_vendor/lib64/hw" "$MODDIR/patched_vendor/lib64/camera" 2>/dev/null || true
 
 apply_vendor_file() {
   local MODE="$1" KIND="$2" REL="$3"
@@ -123,12 +123,8 @@ apply_vendor_file() {
   fi
 }
 
-if [ -f /vendor/etc/camera/camxoverridesettingsOfUltra.txt ]; then
-  apply_vendor_file camx camx etc/camera/camxoverridesettingsOfUltra.txt
-fi
-if [ -f /vendor/etc/camera/camxoverridesettings.txt ]; then
-  apply_vendor_file camx camx etc/camera/camxoverridesettings.txt
-fi
+apply_vendor_file camx camx            etc/camera/camxoverridesettingsOfUltra.txt
+apply_vendor_file camx camx            etc/camera/camxoverridesettings.txt
 apply_vendor_file hal camera_qcom      lib64/hw/camera.qcom.so
 apply_vendor_file hal chi_override     lib64/hw/com.qti.chi.override.so
 apply_vendor_file hal mcreprocrt       lib64/com.qti.feature2.mcreprocrt.so

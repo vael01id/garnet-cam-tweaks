@@ -41,5 +41,12 @@ Universal, Magisk / KernelSU / APatch camera module for **Poco X6 5G / Redmi Not
 ## Uninstall
 Remove the module from your root manager and reboot.
 
+## Building from Source
+Requires Android NDK r28 (`ANDROID_NDK_HOME` or `--ndk`) and Python 3:
+```bash
+python scripts/build.py
+```
+Compiles `scripts/src/*.c` into the zero-relocation ARM64 static-PIE binary (`module/bin/arm64/garnet_patcher`), verifies `0` relocations and 16KB-page-safe `PT_LOAD` alignment, and packages `dist/garnet-cam-tweaks-v2.5.0.zip`. Java helper sources (`ZoomManager.java`, `VirtualCameraReprocessor.java`) live under `scripts/java/`.
+
 ## Credits
 - Vael ([@vael01id](https://github.com/vael01id))

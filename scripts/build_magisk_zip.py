@@ -37,7 +37,10 @@ def main():
                 zi.compress_type = zipfile.ZIP_STORED if fn.endswith(".gz") else zipfile.ZIP_DEFLATED
                 is_exec = rel.endswith(".sh") or fn in EXEC_NAMES
                 zi.external_attr = (0o755 if is_exec else 0o644) << 16
-                zf.writestr(zi, data)
+                if zi.compress_type == zipfile.ZIP_DEFLATED:
+                    zf.writestr(zi, data, compresslevel=9)
+                else:
+                    zf.writestr(zi, data)
 
     sz = os.path.getsize(args.out)
     print(f"[OK] Built {args.out} ({sz:,d} bytes / {sz/1024:.1f} KB)")
