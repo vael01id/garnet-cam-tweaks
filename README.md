@@ -32,7 +32,7 @@ Universal, Magisk / KernelSU / APatch camera module for **Poco X6 5G / Redmi Not
 - **Grade:** Pull Exposure down `~-1.4` to `-2.4` stops as needed and add `+15–25%` saturation to taste.
 
 ## Installation
-1. Download `garnet-cam-tweaks-v2.3.1.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
+1. Download `garnet-cam-tweaks-v2.3.2.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
 2. If you use **Klee Zoom Mod** (LSPosed / Vector), remove `com.android.camera` from its scope.
 3. Flash in Magisk / KernelSU / APatch and reboot.
 4. Optional: check `/data/adb/modules/garnet_oos16_uw_fix/patch.log` to verify patch status.

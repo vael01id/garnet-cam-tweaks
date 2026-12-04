@@ -3746,6 +3746,8 @@ static int apply_aosp_direct_jpeg_patches(uint8_t *dex, size_t dlen,
     uint32_t s_apply_zsl  = dex_find_str_id(dex, dlen, &dv, "applyZsl(): ");
     uint32_t s_cap_zsl    = dex_find_str_id(dex, dlen, &dv, "applySettingsForCapture: mtk needScreenLight, applyZsl false");
     uint32_t s_mivi_rnd   = dex_find_str_id(dex, dlen, &dv, "applyMIVIRenderType: ");
+    uint32_t s_my_algoup  = dex_find_str_id(dex, dlen, &dv, "mySupportAlgoUp =");
+    uint32_t ft_tid       = dex_find_type_id(dex, dlen, &dv, "Ljava/util/concurrent/FutureTask;");
 
     /* Locate applyZsl static helper (shorty VLL, logs "applyZsl(): ") if present in this DEX */
     uint32_t zsl_mid = 0xFFFFFFFFu;
@@ -3879,6 +3881,32 @@ static int apply_aosp_direct_jpeg_patches(uint8_t *dex, size_t dlen,
                             code[i + 6] == 0x54 && code[i + 10] == 0x54) {
                             memset(code + i, 0, 6);
                             edits++;
+                        }
+                        i += st;
+                    }
+                }
+
+                /* 4. PreviewSaveRequest.run: NOP `if-eqz` before `new FutureTask` so disabling
+                 *    LocalParallel never leaves FutureTask null and crashes FutureTask.get() */
+                if (s_my_algoup != 0xFFFFFFFFu && ft_tid != 0xFFFFFFFFu && lp_len && clen >= 1000 &&
+                    dex_code_has_str(code, clen, s_my_algoup, (size_t *)0)) {
+                    for (size_t i = 0; i < clen; ) {
+                        size_t st = dex_insn_step(code, clen, i);
+                        if (st == 0 || i + st > clen) break;
+                        if (i >= 12 && code[i] == 0x22 && st == 4 && rd16(code + i + 2) == ft_tid) {
+                            uint8_t vreg = code[i + 1];
+                            if (code[i - 12] == 0x6e && code[i - 6] == 0x0a && code[i - 5] == vreg &&
+                                code[i - 4] == 0x38 && code[i - 3] == vreg) {
+                                uint16_t mid = rd16(code + i - 10);
+                                size_t mlen = 0;
+                                const uint8_t *mn = (mid < dv.meth_cnt)
+                                    ? dex_method_name_str(dex, dlen, &dv, mid, &mlen)
+                                    : (const uint8_t *)0;
+                                if (mn && mlen == lp_len && memcmp(mn, lp_name, lp_len) == 0) {
+                                    memset(code + i - 4, 0, 4);
+                                    edits++;
+                                }
+                            }
                         }
                         i += st;
                     }
