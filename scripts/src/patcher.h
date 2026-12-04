@@ -159,11 +159,11 @@ void     sha1_calc(const uint8_t *data, size_t len, uint8_t out[20]);
 #define DEX_A0_TRAMPOLINE_OFF  1435u
 #define NCAMX_KEYS             21
 
-extern const uint8_t     RULE_BLOB[1831];
+extern const uint8_t     RULE_BLOB[1973];
 extern const PatRule     CAMQCOM_RULES[1];
 extern const PatRule     MCREPROCRT_RULES[1];
 extern const PatRule     CHI_FIXED_RULES[4];
-extern const PatRule     DEX_PAT_RULES[36];
+extern const PatRule     DEX_PAT_RULES[37];
 extern const DexMethRule DEX_METH_RULES[4];
 
 extern const uint8_t OIS_MGR_ZOOM_CTX[20];
