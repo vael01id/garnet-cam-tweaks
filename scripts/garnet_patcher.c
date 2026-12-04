@@ -1732,6 +1732,89 @@ static size_t patch_asf33_ope_v2(const C7Tree *t) {
     return patched;
 }
 
+static size_t patch_tf12_ope_v2(const C7Tree *t, const char *kind) {
+    int is_wide  = (xstrcmp(kind, "wide") == 0);
+    int is_ultra = (xstrcmp(kind, "ultra") == 0);
+    if (!is_wide && !is_ultra) return 0;
+
+    C7RgnSlot *slots = (C7RgnSlot *)alloc_buf(C7_MAX_SLOTS * sizeof(C7RgnSlot));
+    if (!slots) return 0;
+    uint32_t nslots = c7_collect_module_regions(t, "tf12_ope_v2", 0x18cu, 0x18u, 0x1cu, 0x188u, 0x1190u, slots);
+    size_t patched = 0;
+
+    for (uint32_t s = 0; s < nslots; s++) {
+        float mg = slots[s].min_gain_start;
+        uint8_t *rgn = t->buf + slots[s].file_off;
+        int changed = 0;
+
+        /* 1. Clamp a2_max_c > 255 -> 255 across all gains/passes (fixes Titan640 8-bit bfi wrap 256 -> 0 in ultra.bin) */
+        for (uint32_t p = 0; p < 4u; p++) {
+            uint8_t *pb = rgn + (size_t)p * 0x464u;
+            if (rdf32(pb + 0x158u) > 255.0f) {
+                wrf32(pb + 0x158u, 255.0f);
+                changed = 1;
+            }
+        }
+
+        /* 2 & 3. High-ISO (>= 1600, min_gain_start >= 28.0) chroma-only TF tuning on active Video/Preview passes (P0..P2).
+         * Luma (a1Y/a4Y/a2Y), motion thresholds (noise_params/fs_decision), MFNR (a2_max_c<245 or a2_min_c<100), and ISO<=800 stay 100% stock. */
+        if (mg >= 28.0f) {
+            int tier = (mg < 56.0f) ? 1 : ((mg < 100.0f) ? 2 : 3);
+            for (uint32_t p = 0; p < 3u; p++) {
+                uint8_t *pb = rgn + (size_t)p * 0x464u;
+                if (rdf32(pb + 0x004u) <= 0.5f) continue;
+                float mx  = rdf32(pb + 0x158u);
+                float mn  = rdf32(pb + 0x15cu);
+                float slp = rdf32(pb + 0x160u);
+                if (mx < 245.0f || mn < 100.0f) continue;
+
+                float tgt_min, tgt_a1;
+                if (tier == 1) {
+                    tgt_min = is_wide ? 215.0f : (p == 0u ? 200.0f : 210.0f);
+                    tgt_a1  = (p == 0u) ? 210.0f : 212.0f;
+                } else if (tier == 2) {
+                    tgt_min = is_wide ? 228.0f : (p == 0u ? 220.0f : 224.0f);
+                    tgt_a1  = (p == 0u) ? 222.0f : 224.0f;
+                } else {
+                    tgt_min = is_wide ? 235.0f : (p == 0u ? 228.0f : 230.0f);
+                    tgt_a1  = 230.0f;
+                }
+
+                /* 2. Raise a2_min_c & scale a2_slope_c proportionally (reduces pre-ANR raw chroma bleed, 0% ghosting risk) */
+                if (mn < tgt_min && tgt_min < mx) {
+                    float new_slp = slp * ((mx - tgt_min) / (mx - mn));
+                    new_slp = clampf_c7((float)(int)(new_slp + 0.5f), 1.0f, 255.0f);
+                    wrf32(pb + 0x15cu, tgt_min);
+                    wrf32(pb + 0x160u, new_slp);
+                    changed = 1;
+                }
+
+                /* 3. Gently raise static-only chroma temporal blend a1C/a4C[5..8]; keep motion bins [0..4] 100% stock */
+                for (uint32_t k = 0; k < 2u; k++) {
+                    uint32_t off = (k == 0u) ? 0x18cu : 0x1d4u;
+                    float v4 = rdf32(pb + off + 4u * 4u);
+                    float v8 = rdf32(pb + off + 8u * 4u);
+                    if (v8 >= 150.0f && v8 < tgt_a1 && v4 < tgt_a1) {
+                        for (uint32_t i = 5u; i <= 8u; i++) {
+                            float cur = rdf32(pb + off + i * 4u);
+                            float nv  = v4 + (tgt_a1 - v4) * ((float)(i - 4u) * 0.25f);
+                            nv = (float)(int)(nv + 0.5f);
+                            if (nv > tgt_a1) nv = tgt_a1;
+                            if (nv > cur) {
+                                wrf32(pb + off + i * 4u, nv);
+                                changed = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (changed) patched++;
+    }
+    free_buf((uint8_t *)slots, C7_MAX_SLOTS * sizeof(C7RgnSlot));
+    return patched;
+}
+
 static int cmd_patch_tuned(const char *kind, const char *src, const char *dst) {
     const TunedWbSpec *sp = (const TunedWbSpec *)0;
     for (size_t i = 0; i < ARRAY_LEN(TUNED_WB_SPECS); i++) {
@@ -1758,11 +1841,12 @@ static int cmd_patch_tuned(const char *kind, const char *src, const char *dst) {
     size_t ccm_patched = patch_cc13_ope_matrices(buf, sz, sp->ccm);
     size_t aec_patched = patch_aec_knees(buf, sz, kind);
     size_t eis_patched = patch_eis14_sw(buf, sz, kind);
-    size_t anr_patched = 0, asf_patched = 0;
+    size_t anr_patched = 0, asf_patched = 0, tf_patched = 0;
     C7Tree c7;
     if (c7_tree_init(&c7, buf, sz) == 0) {
         anr_patched = patch_anr12_ope_v2(&c7, kind);
         asf_patched = patch_asf33_ope_v2(&c7);
+        tf_patched  = patch_tf12_ope_v2(&c7, kind);
         c7_tree_free(&c7);
     }
     wr32(buf + sz - 4, crc32_calc(buf, sz - 4));
@@ -1776,7 +1860,8 @@ static int cmd_patch_tuned(const char *kind, const char *src, const char *dst) {
     xput_u32(1, (uint32_t)aec_patched); xputs(1, " AEC + ");
     xput_u32(1, (uint32_t)eis_patched); xputs(1, " eis14_sw + ");
     xput_u32(1, (uint32_t)anr_patched); xputs(1, " anr12 + ");
-    xput_u32(1, (uint32_t)asf_patched); xputs(1, " asf33\n");
+    xput_u32(1, (uint32_t)asf_patched); xputs(1, " asf33 + ");
+    xput_u32(1, (uint32_t)tf_patched); xputs(1, " tf12\n");
     return 0;
 }
 

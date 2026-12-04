@@ -1,6 +1,6 @@
 id=garnet_oos16_uw_fix
 name=Garnet Cam Tweaks
-version=v2.4.0
-versionCode=2400
+version=v2.5.0
+versionCode=2500
 author=Vael
-description=Universal camera tweaks for garnet (OOS16, HyperOS, AOSP): Low-light ISP & stabilization overhaul (Chromatix7 high-ISO chroma-only ANR12 NR & ISO>800 anti-grit ASF33, pre-MIPI sensor digital gain OV64B 4x / IMX355 2x, shutter-first AEC knees, EISv3 Z-Lock roll stabilization, daytime OIS center-lock & boosted FHD60/UW EIS margins), AOSP Universal Leica native MIVI UV-swap fix, 3.3K Open Gate 4:3 (24/30fps), full 4:3 sensor readout for 16:9 Video, 4K24/4K30/1080p24/1080p60 Gyro EIS, locked 1080p60 & 42C thermal FPS fix, seamless Rear/Front flip stitcher, Front 60FPS, 10x FHD60 zoom, [0.6x, 1x, 2x, 5x, 10x] buttons, LTM151 DR, smart SDR/Canon Log bitrate split, symmetric smooth zoom, zoomed OIS fix, Pro 10-bit RAW, OOS16 Pro/Flash fix, calibrated colors & 0.6x LDC.
+description=Universal camera tweaks for garnet (OOS16, HyperOS, AOSP): Low-light ISP & stabilization overhaul (Chromatix7 high-ISO chroma-only ANR12 + TF121 temporal chroma NR & UW a2_max_c 256->255 overflow fix + ISO>800 anti-grit ASF33, pre-MIPI sensor digital gain OV64B 4x / IMX355 2x, shutter-first AEC knees, EISv3 Z-Lock roll stabilization, daytime OIS center-lock & boosted FHD60/UW EIS margins), AOSP Universal Leica native MIVI UV-swap fix, 3.3K Open Gate 4:3 (24/30fps), full 4:3 sensor readout for 16:9 Video, 4K24/4K30/1080p24/1080p60 Gyro EIS, locked 1080p60 & 42C thermal FPS fix, seamless Rear/Front flip stitcher, Front 60FPS, 10x FHD60 zoom, [0.6x, 1x, 2x, 5x, 10x] buttons, LTM151 DR, smart SDR/Canon Log bitrate split, symmetric smooth zoom, zoomed OIS fix, Pro 10-bit RAW, OOS16 Pro/Flash fix, calibrated colors & 0.6x LDC.

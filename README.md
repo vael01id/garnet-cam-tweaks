@@ -22,7 +22,7 @@ Universal, Magisk / KernelSU / APatch camera module for **Poco X6 5G / Redmi Not
 - **4K & 24/60fps Hardware Gyro EIS:** Unlocks native HAL EISv3 (`vsquality` + `is60fpseisSupported`/`is1080p60fpseisSupported`) for `4K30`, `4K24`, `1080p24`, and `1080p60` alongside `720p30` and `1080p30`.
 - **Locked `1080p60` & Full `42°C` Thermal FPS Fix:** Disables low-light dynamic FPS drops (`is60fpsDynamicSupported=FALSE`, `dynamicFpsSupported=0@0`) and removes both `42°C → 25fps` Qualcomm IPA clamps (keeping `45°C`/`48°C` thermal safety intact).
 - **Smart Bitrate Split (SDR Daily vs Canon Log):** Balances daily SDR video for ~35–40% smaller files & cooler encoding (`4K`/Open Gate `45M HEVC / 58M H.264`; `1080p60` `28M / 36M`; `1080p24/30` `20M / 26M`; `720p` `12M / 16M`), while automatically switching to full grading bitrates whenever **Pro Video Canon Log** is active (`4K`/Open Gate `63M HEVC / 78M H.264`; `1080p` `33M / 42M`; `720p` `19M / 25M`).
-- **Low-Light ISP & Stabilization Overhaul (v2.4.0):** Chromatix7 high-ISO chroma-only `anr12_ope_v2` NR (preserves luma detail with zero watercolor smear) + `asf33_ope_v2` anti-grit reduction strictly above ISO 800 (ISO <=800 100% stock), pre-MIPI sensor digital gain unlock (OV64B 4x / IMX355 2x), shutter-first AEC exposure knees, EISv3 Z-Lock roll stabilization, smart daytime OIS center-lock, and boosted FHD60/UW EIS margins.
+- **Low-Light ISP & Stabilization Overhaul (v2.5.0):** Chromatix7 high-ISO chroma-only `anr12_ope_v2` spatial NR + `tf12_ope_v2` temporal chroma NR (fixes stock UltraWide `a2_max_c=256->255` 8-bit overflow, raises high-ISO `a2_min_c` & static-only `a1C/a4C` while keeping luma & motion thresholds 100% stock) + `asf33_ope_v2` anti-grit reduction strictly above ISO 800 (ISO <=800 100% stock), pre-MIPI sensor digital gain unlock (OV64B 4x / IMX355 2x), shutter-first AEC exposure knees, EISv3 Z-Lock roll stabilization, smart daytime OIS center-lock, and boosted FHD60/UW EIS margins.
 - **Image Quality Tuning:** Full-strength temporal NR (TF121) paired with anti-watercolor luma tuning (ANR121), dedicated UltraWide (`0.6x`) low-light shadow Chroma NR (eliminates red/magenta speckles without blurring luma), `IPELTM151` dynamic range tuning (gentle shadow lift, smoother highlight roll-off, cleaner local contrast), reduced digital oversharpening (0% sharpening in Video Log, soft natural detail with zero coarse halos in Photo/Video), calibrated Rec.709 colors, and full `0.6x` distortion correction (LDC).
 
 ## Video Log Grading (DaVinci Resolve CST)
@@ -33,7 +33,7 @@ Universal, Magisk / KernelSU / APatch camera module for **Poco X6 5G / Redmi Not
 - **Grade:** Pull Exposure down `~-1.4` to `-2.4` stops as needed and add `+15–25%` saturation to taste.
 
 ## Installation
-1. Download `garnet-cam-tweaks-v2.4.0.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
+1. Download `garnet-cam-tweaks-v2.5.0.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
 2. If you use **Klee Zoom Mod** (LSPosed / Vector), remove `com.android.camera` from its scope.
 3. Flash in Magisk / KernelSU / APatch and reboot.
 4. Optional: check `/data/adb/modules/garnet_oos16_uw_fix/patch.log` to verify patch status.
