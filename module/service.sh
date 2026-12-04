@@ -12,7 +12,7 @@ while [ "$(getprop sys.boot_completed)" != "1" ]; do
 done
 sleep 3
 
-echo "=== Garnet Cam Tweaks v2.3.3 post-boot ($(date 2>/dev/null || true)) ===" >> "$LOG"
+echo "=== Garnet Cam Tweaks v2.4.0 post-boot ($(date 2>/dev/null || true)) ===" >> "$LOG"
 chmod 0755 "$PATCHER" 2>/dev/null || true
 
 RESETPROP="$(command -v resetprop 2>/dev/null || true)"
@@ -23,6 +23,7 @@ fi
 file_stamp() {
   stat -c '%s:%Y' "$1" 2>/dev/null || ls -l "$1" 2>/dev/null
 }
+PATCHER_STAMP="$(file_stamp "$PATCHER")"
 
 get_ctx() {
   ls -Z "$1" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i ~ /^u:object_r:/) {print $i; exit}}'
@@ -85,7 +86,7 @@ apply_vendor_file() {
     return 0
   fi
 
-  CUR_STAMP="$(file_stamp "$DST")"
+  CUR_STAMP="$(file_stamp "$DST"):$PATCHER_STAMP"
   OLD_STAMP="$(cat "$STAMP" 2>/dev/null || true)"
 
   if [ ! -f "$SRC" ] || [ "$CUR_STAMP" != "$OLD_STAMP" ]; then
@@ -93,6 +94,8 @@ apply_vendor_file() {
       "$PATCHER" patch-camx "$DST" "${SRC}.tmp" >> "$LOG" 2>&1
     elif [ "$MODE" = "tuned" ]; then
       "$PATCHER" patch-tuned "$KIND" "$DST" "${SRC}.tmp" >> "$LOG" 2>&1
+    elif [ "$MODE" = "sensormod" ]; then
+      "$PATCHER" patch-sensormod "$KIND" "$DST" "${SRC}.tmp" >> "$LOG" 2>&1
     else
       "$PATCHER" patch-hal "$KIND" "$DST" "${SRC}.tmp" >> "$LOG" 2>&1
     fi
@@ -130,6 +133,10 @@ apply_vendor_file hal camera_qcom      lib64/hw/camera.qcom.so
 apply_vendor_file hal chi_override     lib64/hw/com.qti.chi.override.so
 apply_vendor_file hal mcreprocrt       lib64/com.qti.feature2.mcreprocrt.so
 apply_vendor_file hal feature2_generic lib64/com.qti.feature2.generic.so
+apply_vendor_file hal ov64b_drv        lib64/camera/com.qti.sensor.garnet_aac_ov64b40_wide_i.so
+apply_vendor_file hal imx355_drv       lib64/camera/com.qti.sensor.garnet_ofilm_imx355_ultra_ii.so
+apply_vendor_file sensormod ov64b      lib64/camera/com.qti.sensormodule.garnet_aac_ov64b40_wide_i.bin
+apply_vendor_file sensormod imx355     lib64/camera/com.qti.sensormodule.garnet_ofilm_imx355_ultra_ii.bin
 apply_vendor_file tuned wide           lib64/camera/com.qti.tuned.garnet_aac_ov64b40_wide_i.bin
 apply_vendor_file tuned ultra          lib64/camera/com.qti.tuned.garnet_ofilm_imx355_ultra_global_ii.bin
 
@@ -163,7 +170,7 @@ CAM_APK="$(pm path com.android.camera 2>/dev/null | head -n 1 | sed 's/^package:
 if [ -n "$CAM_APK" ] && [ -f "$CAM_APK" ] && ! is_mounted "$CAM_APK"; then
   CAM_DIR="$(dirname "$CAM_APK")"
   mkdir -p "$MODDIR/apk/empty_oat"
-  CUR_STAMP="$(file_stamp "$CAM_APK"):$APK_PATCH_CMD"
+  CUR_STAMP="$(file_stamp "$CAM_APK"):$APK_PATCH_CMD:$PATCHER_STAMP"
   OLD_STAMP="$(cat "$MODDIR/apk/.src_stamp" 2>/dev/null || true)"
 
   if [ ! -f "$MODDIR/apk/camera_patched.apk" ] || [ "$CUR_STAMP" != "$OLD_STAMP" ]; then

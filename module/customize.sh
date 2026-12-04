@@ -24,12 +24,13 @@ mkdir -p "$MODPATH/apk/empty_oat"
 
 LOG="$MODPATH/patch.log"
 : > "$LOG"
-echo "=== Garnet Cam Tweaks v2.3.3 install ($(date 2>/dev/null || true)) ===" >> "$LOG"
+echo "=== Garnet Cam Tweaks v2.4.0 install ($(date 2>/dev/null || true)) ===" >> "$LOG"
 echo "ROM: $(getprop ro.build.fingerprint)" >> "$LOG"
 
 file_stamp() {
   stat -c '%s:%Y' "$1" 2>/dev/null || ls -l "$1" 2>/dev/null
 }
+PATCHER_STAMP="$(file_stamp "$PATCHER")"
 
 # Detect upgrade from legacy v1.0-v1.2 overlay module (which currently overlays /vendor).
 # Defer vendor patching to first post-boot service.sh run when /vendor is 100% clean stock.
@@ -52,7 +53,7 @@ else
     [ -f "$CAMX_SRC" ] || continue
     CAMX_DST="$MODPATH/patched_vendor/$CAMX_REL"
     if "$PATCHER" patch-camx "$CAMX_SRC" "$CAMX_DST" >> "$LOG" 2>&1; then
-      file_stamp "$CAMX_SRC" > "${CAMX_DST}.src_stamp"
+      printf '%s:%s\n' "$(file_stamp "$CAMX_SRC")" "$PATCHER_STAMP" > "${CAMX_DST}.src_stamp"
       ui_print "  [OK] $(basename "$CAMX_SRC")"
     else
       rm -f "$CAMX_DST" "${CAMX_DST}.src_stamp"
@@ -65,12 +66,14 @@ else
     [ -f "$SRC" ] || return 0
     if [ "$MODE" = "tuned" ]; then
       "$PATCHER" patch-tuned "$KIND" "$SRC" "$DST" >> "$LOG" 2>&1
+    elif [ "$MODE" = "sensormod" ]; then
+      "$PATCHER" patch-sensormod "$KIND" "$SRC" "$DST" >> "$LOG" 2>&1
     else
       "$PATCHER" patch-hal "$KIND" "$SRC" "$DST" >> "$LOG" 2>&1
     fi
     RC=$?
     if [ "$RC" -eq 0 ] && [ -f "$DST" ]; then
-      file_stamp "$SRC" > "${DST}.src_stamp"
+      printf '%s:%s\n' "$(file_stamp "$SRC")" "$PATCHER_STAMP" > "${DST}.src_stamp"
       ui_print "  [OK] $KIND"
     else
       rm -f "$DST" "${DST}.src_stamp"
@@ -78,12 +81,16 @@ else
     fi
   }
 
-  patch_vendor_file hal   camera_qcom      /vendor/lib64/hw/camera.qcom.so                              "$MODPATH/patched_vendor/lib64/hw/camera.qcom.so"
-  patch_vendor_file hal   chi_override     /vendor/lib64/hw/com.qti.chi.override.so                     "$MODPATH/patched_vendor/lib64/hw/com.qti.chi.override.so"
-  patch_vendor_file hal   mcreprocrt       /vendor/lib64/com.qti.feature2.mcreprocrt.so                 "$MODPATH/patched_vendor/lib64/com.qti.feature2.mcreprocrt.so"
-  patch_vendor_file hal   feature2_generic /vendor/lib64/com.qti.feature2.generic.so                    "$MODPATH/patched_vendor/lib64/com.qti.feature2.generic.so"
-  patch_vendor_file tuned wide             /vendor/lib64/camera/com.qti.tuned.garnet_aac_ov64b40_wide_i.bin "$MODPATH/patched_vendor/lib64/camera/com.qti.tuned.garnet_aac_ov64b40_wide_i.bin"
-  patch_vendor_file tuned ultra            /vendor/lib64/camera/com.qti.tuned.garnet_ofilm_imx355_ultra_global_ii.bin "$MODPATH/patched_vendor/lib64/camera/com.qti.tuned.garnet_ofilm_imx355_ultra_global_ii.bin"
+  patch_vendor_file hal       camera_qcom      /vendor/lib64/hw/camera.qcom.so                                        "$MODPATH/patched_vendor/lib64/hw/camera.qcom.so"
+  patch_vendor_file hal       chi_override     /vendor/lib64/hw/com.qti.chi.override.so                               "$MODPATH/patched_vendor/lib64/hw/com.qti.chi.override.so"
+  patch_vendor_file hal       mcreprocrt       /vendor/lib64/com.qti.feature2.mcreprocrt.so                           "$MODPATH/patched_vendor/lib64/com.qti.feature2.mcreprocrt.so"
+  patch_vendor_file hal       feature2_generic /vendor/lib64/com.qti.feature2.generic.so                              "$MODPATH/patched_vendor/lib64/com.qti.feature2.generic.so"
+  patch_vendor_file hal       ov64b_drv        /vendor/lib64/camera/com.qti.sensor.garnet_aac_ov64b40_wide_i.so       "$MODPATH/patched_vendor/lib64/camera/com.qti.sensor.garnet_aac_ov64b40_wide_i.so"
+  patch_vendor_file hal       imx355_drv       /vendor/lib64/camera/com.qti.sensor.garnet_ofilm_imx355_ultra_ii.so    "$MODPATH/patched_vendor/lib64/camera/com.qti.sensor.garnet_ofilm_imx355_ultra_ii.so"
+  patch_vendor_file sensormod ov64b            /vendor/lib64/camera/com.qti.sensormodule.garnet_aac_ov64b40_wide_i.bin "$MODPATH/patched_vendor/lib64/camera/com.qti.sensormodule.garnet_aac_ov64b40_wide_i.bin"
+  patch_vendor_file sensormod imx355           /vendor/lib64/camera/com.qti.sensormodule.garnet_ofilm_imx355_ultra_ii.bin "$MODPATH/patched_vendor/lib64/camera/com.qti.sensormodule.garnet_ofilm_imx355_ultra_ii.bin"
+  patch_vendor_file tuned     wide             /vendor/lib64/camera/com.qti.tuned.garnet_aac_ov64b40_wide_i.bin       "$MODPATH/patched_vendor/lib64/camera/com.qti.tuned.garnet_aac_ov64b40_wide_i.bin"
+  patch_vendor_file tuned     ultra            /vendor/lib64/camera/com.qti.tuned.garnet_ofilm_imx355_ultra_global_ii.bin "$MODPATH/patched_vendor/lib64/camera/com.qti.tuned.garnet_ofilm_imx355_ultra_global_ii.bin"
 fi
 
 APK_PATCH_CMD="patch-apk"
@@ -101,7 +108,7 @@ if [ -n "$CAM_APK" ] && [ -f "$CAM_APK" ]; then
   else
     ui_print "- Checking MIUI/Leica Camera APK ($APK_PATCH_CMD)..."
     if "$PATCHER" "$APK_PATCH_CMD" "$CAM_APK" "$MODPATH/apk/camera_patched.apk" >> "$LOG" 2>&1 && [ -f "$MODPATH/apk/camera_patched.apk" ]; then
-      printf '%s:%s\n' "$(file_stamp "$CAM_APK")" "$APK_PATCH_CMD" > "$MODPATH/apk/.src_stamp"
+      printf '%s:%s:%s\n' "$(file_stamp "$CAM_APK")" "$APK_PATCH_CMD" "$PATCHER_STAMP" > "$MODPATH/apk/.src_stamp"
       ui_print "  [OK] MIUI/Leica Camera APK patched"
     else
       rm -f "$MODPATH/apk/camera_patched.apk" "$MODPATH/apk/.src_stamp"
