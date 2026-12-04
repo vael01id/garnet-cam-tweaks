@@ -24,7 +24,7 @@ mkdir -p "$MODPATH/apk/empty_oat"
 
 LOG="$MODPATH/patch.log"
 : > "$LOG"
-echo "=== Garnet Cam Tweaks v2.3.2 install ($(date 2>/dev/null || true)) ===" >> "$LOG"
+echo "=== Garnet Cam Tweaks v2.3.3 install ($(date 2>/dev/null || true)) ===" >> "$LOG"
 echo "ROM: $(getprop ro.build.fingerprint)" >> "$LOG"
 
 file_stamp() {
@@ -90,7 +90,7 @@ APK_PATCH_CMD="patch-apk"
 if [ ! -d /my_product ] && [ ! -d /mi_ext ] && [ ! -f /system_ext/lib64/libcsextimpl.so ] && \
    [ ! -d /system_ext/priv-app/MiuiSystemUI ] && [ ! -d /product/priv-app/MiuiSystemUI ] && \
    [ ! -d /system/priv-app/MiuiSystemUI ]; then
-  APK_PATCH_CMD="patch-apk-direct"
+  APK_PATCH_CMD="patch-apk-aosp"
 fi
 
 CAM_APK="$(pm path com.android.camera 2>/dev/null | head -n 1 | sed 's/^package://')"

@@ -12,7 +12,7 @@ while [ "$(getprop sys.boot_completed)" != "1" ]; do
 done
 sleep 3
 
-echo "=== Garnet Cam Tweaks v2.3.2 post-boot ($(date 2>/dev/null || true)) ===" >> "$LOG"
+echo "=== Garnet Cam Tweaks v2.3.3 post-boot ($(date 2>/dev/null || true)) ===" >> "$LOG"
 chmod 0755 "$PATCHER" 2>/dev/null || true
 
 RESETPROP="$(command -v resetprop 2>/dev/null || true)"
@@ -151,12 +151,12 @@ while ! pm path android >/dev/null 2>&1 && [ "$TRIES" -lt 10 ]; do
 done
 
 # AOSP custom ROMs (non-OOS16, non-HyperOS) hit qdgralloc NV21 <-> MIVI/cameraId 5 NV12 U/V swap;
-# route Universal Leica to direct-HAL JPEG while keeping native MIVI intact on HyperOS 1/2/3/4.
+# keep native MIVI (ArcSoft SR zoom, HDR, Leica LUT) intact and fix U/V in VirtualCameraReprocessor.
 APK_PATCH_CMD="patch-apk"
 if [ ! -d /my_product ] && [ ! -d /mi_ext ] && [ ! -f /system_ext/lib64/libcsextimpl.so ] && \
    [ ! -d /system_ext/priv-app/MiuiSystemUI ] && [ ! -d /product/priv-app/MiuiSystemUI ] && \
    [ ! -d /system/priv-app/MiuiSystemUI ]; then
-  APK_PATCH_CMD="patch-apk-direct"
+  APK_PATCH_CMD="patch-apk-aosp"
 fi
 
 CAM_APK="$(pm path com.android.camera 2>/dev/null | head -n 1 | sed 's/^package://')"
