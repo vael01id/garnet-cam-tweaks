@@ -467,7 +467,30 @@ int apply_raw_log_patches(uint8_t *dex, size_t dlen, int *out_zlog_hooked) {
                         0x6e, 0x30, (uint8_t)rf.mid_in, (uint8_t)(rf.mid_in >> 8), 0x86, 0x07
                     };
                     memcpy(code + b0s, tr, 52); memset(code + b0s + 52, 0, b0e - b0s - 52);
-                    memcpy(code + b1s, tr, 52); memset(code + b1s + 52, 0, b1e - b1s - 52);
+                    size_t b1off = 0;
+                    if (b1e >= b1s + 76 && b1s >= 28 && b2s >= 16 &&
+                        code[b1s - 28] == 0x6e && code[b1s - 27] == 0x30 &&
+                        code[b1s - 24] == 0xfd && code[b1s - 23] == 0x03 &&
+                        code[b1s - 16] == 0x0c && code[b1s - 15] == 0x0f &&
+                        code[b1s - 10] == 0x1f && code[b1s - 9] == 0x00 &&
+                        code[b1s - 8] == 0x0c && code[b1s - 7] == 0x03 &&
+                        code[b2s - 16] == 0x62 && code[b2s - 15] == 0x07 &&
+                        code[b2s - 12] == 0x6e && code[b2s - 11] == 0x30 &&
+                        rd16(code + b2s - 10) == rd16(code + b1s - 26)) {
+                        uint16_t fid_crop = rd16(code + b2s - 14);
+                        uint16_t mid_set  = rd16(code + b2s - 10);
+                        const uint8_t crop_fix[24] = {
+                            0x15, 0x06, 0x80, 0x3f,
+                            0x2d, 0x06, 0x01, 0x06,
+                            0x3c, 0x06, 0x03, 0x00,
+                            0x07, 0xf3,
+                            0x62, 0x07, (uint8_t)fid_crop, (uint8_t)(fid_crop >> 8),
+                            0x6e, 0x30, (uint8_t)mid_set, (uint8_t)(mid_set >> 8), 0x7d, 0x03
+                        };
+                        memcpy(code + b1s, crop_fix, 24);
+                        b1off = 24;
+                    }
+                    memcpy(code + b1s + b1off, tr, 52); memset(code + b1s + b1off + 52, 0, b1e - b1s - b1off - 52);
                     memcpy(code + b2s, tr, 52); memset(code + b2s + 52, 0, b2e - b2s - 52);
                     edits++;
                     if (out_zlog_hooked) *out_zlog_hooked = 1;
