@@ -184,6 +184,9 @@ int cmd_patch_apk(const char *src, const char *dst, int aosp_uv) {
         int fz = apply_fhd60_zoom_buttons_patch(dex, ze.csz);
         fz += apply_fhd60_disable_uw_patch(dex, ze.csz);
         fz += apply_front_60fps_patch(dex, ze.csz);
+        fz += apply_still_sr_disable_fix(dex, ze.csz);
+        fz += apply_liveshot_nullpath_fix(dex, ze.csz);
+        fz += apply_liveshot_oos_tag_hook(dex, ze.csz, &smoother_hooked);
         int e = pe + me + se + oe + re + og + br + vf + zx + fz;
         if (find_bytes(dex, ze.csz, RULE_BLOB + DEX_A0_TRAMPOLINE_OFF, 20, 0) != (size_t)-1) {
             smoother_hooked = 1;

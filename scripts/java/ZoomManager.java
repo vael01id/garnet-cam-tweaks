@@ -143,6 +143,10 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
     private static Field[] cachedResBoolFlds = null;
     private static Object cachedSampleUpdater = null;
     private static Method cachedSampleResMethod = null;
+    private static boolean oplusChecked = false;
+    private static boolean isOplusRom = false;
+    private static Class<?> cachedExifCls = null;
+    private static Method cachedExifSetAttr = null;
 
     private static final int SEG_URI = 0;
     private static final int SEG_PATH = 1;
@@ -246,6 +250,9 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             return applyVideoLog((CaptureRequest.Builder) obj);
         }
         try {
+            if (tryTagLivePhoto(obj)) {
+                return null;
+            }
             if ("ExtraAdapter".equals(obj.getClass().getSimpleName())) {
                 injectOpenGateMenuItem(obj);
             } else {
@@ -255,6 +262,55 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             Log.e(TAG, "apply(1) error", t);
         }
         return null;
+    }
+
+    private static boolean tryTagLivePhoto(Object obj) {
+        Class<?> cls = obj.getClass();
+        Method setAttr = null;
+        if (cls == cachedExifCls) {
+            setAttr = cachedExifSetAttr;
+        } else if (cachedExifCls == null) {
+            boolean hasByteOrder = false;
+            for (Field f : cls.getDeclaredFields()) {
+                if (f.getType() == ByteOrder.class) {
+                    hasByteOrder = true;
+                    break;
+                }
+            }
+            if (hasByteOrder) {
+                Method found = null;
+                int count = 0;
+                for (Method m : cls.getDeclaredMethods()) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (Modifier.isPublic(m.getModifiers()) && !Modifier.isStatic(m.getModifiers()) &&
+                            m.getReturnType() == Void.TYPE && pts.length == 2 &&
+                            pts[0] == String.class && pts[1] == String.class) {
+                        found = m;
+                        count++;
+                    }
+                }
+                if (count == 1 && found != null) {
+                    cachedExifCls = cls;
+                    cachedExifSetAttr = found;
+                    setAttr = found;
+                }
+            }
+        }
+        if (setAttr == null) return false;
+        try {
+            setAttr.invoke(obj, "motionPhoto", "1");
+            if (!oplusChecked) {
+                isOplusRom = new File("/my_product").isDirectory();
+                oplusChecked = true;
+            }
+            if (isOplusRom) {
+                setAttr.invoke(obj, "UserComment", "Oplus_8388608");
+            }
+            Log.d(TAG, "tagLivePhoto: motionPhoto=1 oplus=" + isOplusRom);
+        } catch (Throwable t) {
+            Log.e(TAG, "tagLivePhoto error", t);
+        }
+        return true;
     }
 
     /**
