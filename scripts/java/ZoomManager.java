@@ -94,6 +94,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
     private static final float SWITCH_ZONE_LOW = 0.92f;          // physical UW -> Wide handoff zone
     private static final float SWITCH_ZONE_HIGH = 1.04f;
     private static final float SWITCH_ZONE_IN_DAMP = 0.55f;      // gentler crossing on 0.6x -> 1.0x
+    private static final float UW_TO_1X_MS = 175.0f;             // brisk ease-in 0.6x -> 1x (no slow tail before switch)
     private static final float SNAP_EPSILON = 0.0018f;
     private static final long MIN_VSYNC_DT_MS = 4L;
     private static final long MAX_ANIM_MS = 2000L;
@@ -565,8 +566,22 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         }
 
         long totalElapsed = now - animStartTimeMs;
+        boolean uwToOneBtn = (lastMode == 0 && animStartRatio < 0.96f
+                && target >= 0.995f && target <= 1.005f);
         float next;
-        if (target <= cur) {
+        boolean done = false;
+        if (uwToOneBtn) {
+            float dur = UW_TO_1X_MS * Math.min(1.0f, (1.0f - animStartRatio) / 0.40f);
+            if (dur < 80.0f) dur = 80.0f;
+            float t = (totalElapsed + 16.0f) / dur;
+            if (t >= 1.0f) {
+                next = 1.0f;
+                done = true;
+            } else {
+                float ease = 0.35f * t + 0.65f * t * t;
+                next = (float) (animStartRatio * Math.pow(target / animStartRatio, ease));
+            }
+        } else if (target <= cur) {
             // Zoom OUT: pre-warm micro-hold for Wide->UW physical switch so IMX355 locks AE/AWB
             // before crossing 0.99x, followed by smoothstep soft-start + log-zoom deceleration.
             boolean crossingOut = (cur >= 0.95f && cur <= 1.05f && target < 0.96f);
@@ -610,7 +625,9 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
 
         frameCount++;
         long sinceRetarget = now - lastRetargetTimeMs;
-        boolean done = Math.abs(target - next) < SNAP_EPSILON || sinceRetarget >= MAX_ANIM_MS;
+        if (!done) {
+            done = Math.abs(target - next) < SNAP_EPSILON || sinceRetarget >= MAX_ANIM_MS;
+        }
         if (done) {
             next = target;
         }

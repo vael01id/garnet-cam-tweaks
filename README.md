@@ -34,7 +34,7 @@ Universal, Magisk / KernelSU / APatch camera module for **Poco X6 5G / Redmi Not
 - **Grade:** Pull Exposure down `~-1.4` to `-2.4` stops as needed and add `+15–25%` saturation to taste.
 
 ## Installation
-1. Download `garnet-cam-tweaks-v2.5.3.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
+1. Download `garnet-cam-tweaks-v2.5.4.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
 2. If you use **Klee Zoom Mod** (LSPosed / Vector), remove `com.android.camera` from its scope.
 3. Flash in Magisk / KernelSU / APatch and reboot.
 4. Optional: check `/data/adb/modules/garnet_oos16_uw_fix/patch.log` to verify patch status.
@@ -47,7 +47,7 @@ Requires Android NDK r28 (`ANDROID_NDK_HOME` or `--ndk`) and Python 3:
 ```bash
 python scripts/build.py
 ```
-Compiles `scripts/src/*.c` into the zero-relocation ARM64 static-PIE binary (`module/bin/arm64/garnet_patcher`), verifies `0` relocations and 16KB-page-safe `PT_LOAD` alignment, and packages `dist/garnet-cam-tweaks-v2.5.3.zip`. Java helper sources (`ZoomManager.java`, `VirtualCameraReprocessor.java`) live under `scripts/java/`.
+Compiles `scripts/src/*.c` into the zero-relocation ARM64 static-PIE binary (`module/bin/arm64/garnet_patcher`), verifies `0` relocations and 16KB-page-safe `PT_LOAD` alignment, and packages `dist/garnet-cam-tweaks-v2.5.4.zip`. Java helper sources (`ZoomManager.java`, `VirtualCameraReprocessor.java`) live under `scripts/java/`.
 
 ## Credits
 - Vael ([@vael01id](https://github.com/vael01id))
