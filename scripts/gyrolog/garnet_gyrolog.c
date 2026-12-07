@@ -17,6 +17,7 @@
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/system_properties.h>
 #include <sys/types.h>
 #include <sys/xattr.h>
@@ -36,9 +37,11 @@
 #define TOGGLE_FILE     "/data/adb/modules/garnet_oos16_uw_fix/gyrolog_enable"
 #define DISABLE_FILE    "/data/adb/modules/garnet_oos16_uw_fix/disable"
 #define TOGGLE_PROP     "persist.garnet.gyrolog"
+#define GCSV_PROP       "persist.garnet.gyrolog.gcsv"
 
 #define SAMPLE_PERIOD_US 5000 /* 200Hz */
 #define INV_G            0.10197162129779283f /* 1 / 9.80665 */
+#define MAX_MOOV_BYTES   (64ULL * 1024ULL * 1024ULL)
 
 #define LOOPER_ID_INOTIFY 1
 #define LOOPER_ID_SENSOR  2
@@ -47,6 +50,18 @@ enum state {
     ST_IDLE = 0,
     ST_RECORDING = 1,
     ST_WAIT_RENAME = 2,
+};
+
+struct imu_rec {
+    uint64_t t_us;
+    float    gx, gy, gz; /* Android raw rad/s */
+    float    ax, ay, az; /* Android raw m/s^2 */
+    uint32_t flags;      /* bit 0 = has_acc */
+};
+
+struct stts_run {
+    uint32_t count;
+    uint32_t delta;
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -70,6 +85,12 @@ static void dlog(const char *fmt, ...) {
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fflush(stderr);
+}
+
+static bool prop_is_true(const char *name) {
+    char prop[PROP_VALUE_MAX] = {0};
+    if (__system_property_get(name, prop) <= 0) return false;
+    return prop[0] == '1' || !strcasecmp(prop, "true") || !strcasecmp(prop, "on");
 }
 
 static bool is_enabled(void) {
@@ -114,7 +135,6 @@ static bool is_final_mp4_name(const char *name) {
     return ends_with_ci(name, ".mp4");
 }
 
-/* Strip leading ".pending-<digits>-", leading ".", and trailing ".tmp" */
 static void derive_final_mp4_name(const char *in, char *out, size_t out_sz) {
     const char *p = in;
     if (strncmp(p, ".pending-", 9) == 0) {
@@ -150,12 +170,9 @@ static bool is_video_start_name(const char *name) {
                        strncmp(clean, "PXL_", 4) == 0));
     if (!video_ext) return false;
 
-    if (strncmp(clean, "VID_", 4) == 0 || strncmp(clean, "MOV_", 4) == 0 ||
-        strncmp(clean, "PXL_", 4) == 0 || strncmp(clean, "VIDEO_", 6) == 0 ||
-        ends_with_ci(name, ".mp4.tmp") || strncmp(name, ".pending-", 9) == 0)
-        return true;
-
-    return false;
+    return strncmp(clean, "VID_", 4) == 0 || strncmp(clean, "MOV_", 4) == 0 ||
+           strncmp(clean, "PXL_", 4) == 0 || strncmp(clean, "VIDEO_", 6) == 0 ||
+           ends_with_ci(name, ".mp4.tmp") || strncmp(name, ".pending-", 9) == 0;
 }
 
 static uint32_t be32(const uint8_t *p) {
@@ -163,23 +180,82 @@ static uint32_t be32(const uint8_t *p) {
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-static int32_t sbe32(const uint8_t *p) {
-    return (int32_t)be32(p);
-}
+static int32_t sbe32(const uint8_t *p) { return (int32_t)be32(p); }
 
 static uint64_t be64(const uint8_t *p) {
     return ((uint64_t)be32(p) << 32) | (uint64_t)be32(p + 4);
+}
+
+static void put_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static void put_be64(uint8_t *p, uint64_t v) {
+    put_be32(p, (uint32_t)(v >> 32));
+    put_be32(p + 4, (uint32_t)v);
+}
+
+static void put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void put_le_f32(uint8_t *p, float v) {
+    uint32_t u;
+    memcpy(&u, &v, 4);
+    p[0] = (uint8_t)u;
+    p[1] = (uint8_t)(u >> 8);
+    p[2] = (uint8_t)(u >> 16);
+    p[3] = (uint8_t)(u >> 24);
+}
+
+static bool pread_all(int fd, void *buf, size_t len, uint64_t off) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, p + done, len - done, (off_t)(off + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        done += (size_t)n;
+    }
+    return true;
+}
+
+static bool pwrite_all(int fd, const void *buf, size_t len, uint64_t off) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pwrite(fd, p + done, len - done, (off_t)(off + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        done += (size_t)n;
+    }
+    return true;
 }
 
 static bool read_box_hdr(int fd, uint64_t off, uint64_t limit,
                          uint32_t *type, uint64_t *box_sz, uint64_t *hdr_sz) {
     if (off + 8 > limit) return false;
     uint8_t b[16];
-    if (pread(fd, b, 8, (off_t)off) != 8) return false;
+    if (!pread_all(fd, b, 8, off)) return false;
     uint64_t sz = be32(b);
     *type = be32(b + 4);
     if (sz == 1) {
-        if (off + 16 > limit || pread(fd, b + 8, 8, (off_t)(off + 8)) != 8)
+        if (off + 16 > limit || !pread_all(fd, b + 8, 8, off + 8))
             return false;
         sz = be64(b + 8);
         *hdr_sz = 16;
@@ -194,92 +270,622 @@ static bool read_box_hdr(int fd, uint64_t off, uint64_t limit,
     return true;
 }
 
-/* O(1) ISO BMFF video track tkhd rotation reader: returns 0, 90, 180, 270, or -1 */
-static int read_mp4_rotation(const char *path) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
+static bool mem_box_hdr(const uint8_t *buf, size_t off, size_t limit,
+                        uint32_t *type, size_t *box_sz, size_t *hdr_sz) {
+    if (off + 8 > limit) return false;
+    uint64_t sz = be32(buf + off);
+    *type = be32(buf + off + 4);
+    if (sz == 1) {
+        if (off + 16 > limit) return false;
+        sz = be64(buf + off + 8);
+        *hdr_sz = 16;
+    } else if (sz == 0) {
+        sz = limit - off;
+        *hdr_sz = 8;
+    } else {
+        *hdr_sz = 8;
+    }
+    if (sz < *hdr_sz || sz > limit - off) return false;
+    *box_sz = (size_t)sz;
+    return true;
+}
+
+static bool moov_has_camm(const uint8_t *moov, size_t len) {
+    for (size_t i = 16; i + 4 <= len; i++) {
+        if (memcmp(moov + i, "camm", 4) == 0 &&
+            memcmp(moov + i - 16, "stsd", 4) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Scan moov children for mvhd duration/next_track_ID, max track_id, and video rotation. */
+struct moov_info {
+    uint64_t mvhd_dur;
+    uint32_t next_tid;
+    uint32_t max_tid;
+    size_t   mvhd_ntid_off;
+    int      video_rot;
+    bool     has_mvhd;
+    bool     has_camm;
+};
+
+static void parse_moov_info(const uint8_t *moov, size_t len, struct moov_info *out) {
+    memset(out, 0, sizeof(*out));
+    out->video_rot = -1;
+    out->has_camm = moov_has_camm(moov, len);
+
+    size_t pos = 0;
+    while (pos + 8 <= len) {
+        uint32_t ctyp;
+        size_t csz, chsz;
+        if (!mem_box_hdr(moov, pos, len, &ctyp, &csz, &chsz)) break;
+        if (ctyp == 0x6D766864u) { /* 'mvhd' */
+            const uint8_t *p = moov + pos + chsz;
+            size_t plen = csz - chsz;
+            if (plen >= 100 && p[0] == 0) {
+                out->mvhd_dur = be32(p + 16);
+                out->next_tid = be32(p + 96);
+                out->mvhd_ntid_off = pos + chsz + 96;
+                out->has_mvhd = true;
+            } else if (plen >= 112 && p[0] == 1) {
+                out->mvhd_dur = be64(p + 24);
+                out->next_tid = be32(p + 108);
+                out->mvhd_ntid_off = pos + chsz + 108;
+                out->has_mvhd = true;
+            }
+        } else if (ctyp == 0x7472616Bu) { /* 'trak' */
+            size_t tpos = pos + chsz, tend = pos + csz;
+            while (tpos + 8 <= tend) {
+                uint32_t ttyp;
+                size_t tsz, thsz;
+                if (!mem_box_hdr(moov, tpos, tend, &ttyp, &tsz, &thsz)) break;
+                if (ttyp == 0x746B6864u) { /* 'tkhd' */
+                    const uint8_t *tk = moov + tpos + thsz;
+                    size_t tklen = tsz - thsz;
+                    if (tklen >= 80 && (tk[0] == 0 || tk[0] == 1)) {
+                        uint8_t ver = tk[0];
+                        uint32_t tid = (ver == 0) ? be32(tk + 12) : be32(tk + 20);
+                        if (tid > out->max_tid) out->max_tid = tid;
+                        size_t moff = (ver == 0) ? 40 : 52;
+                        if (out->video_rot < 0 && moff + 44 <= tklen) {
+                            uint32_t w = be32(tk + moff + 36) >> 16;
+                            uint32_t h = be32(tk + moff + 40) >> 16;
+                            if (w > 0 && h > 0) {
+                                int32_t a = sbe32(tk + moff + 0) >> 16;
+                                int32_t b = sbe32(tk + moff + 4) >> 16;
+                                int32_t c = sbe32(tk + moff + 12) >> 16;
+                                int32_t d = sbe32(tk + moff + 16) >> 16;
+                                if (a == 1 && b == 0 && c == 0 && d == 1) out->video_rot = 0;
+                                else if (a == 0 && b == 1 && c == -1 && d == 0) out->video_rot = 90;
+                                else if (a == -1 && b == 0 && c == 0 && d == -1) out->video_rot = 180;
+                                else if (a == 0 && b == -1 && c == 1 && d == 0) out->video_rot = 270;
+                            }
+                        }
+                    }
+                    break;
+                }
+                tpos += tsz;
+            }
+        }
+        pos += csz;
+    }
+}
+
+static bool stts_push(struct stts_run **runs, size_t *cnt, size_t *cap, uint32_t delta) {
+    if (*cnt > 0 && (*runs)[*cnt - 1].delta == delta) {
+        (*runs)[*cnt - 1].count++;
+        return true;
+    }
+    if (*cnt == *cap) {
+        size_t ncap = (*cap == 0) ? 4096 : (*cap * 2);
+        struct stts_run *nr = (struct stts_run *)realloc(*runs, ncap * sizeof(*nr));
+        if (!nr) return false;
+        *runs = nr;
+        *cap = ncap;
+    }
+    (*runs)[*cnt].count = 1;
+    (*runs)[*cnt].delta = delta;
+    (*cnt)++;
+    return true;
+}
+
+static uint8_t *build_camm_trak(uint32_t tid, uint64_t mvhd_dur, uint64_t mdhd_dur,
+                                uint64_t n_samples, uint64_t camm_payload_off,
+                                const struct stts_run *runs, size_t run_cnt,
+                                size_t *out_sz) {
+    bool tk_v1 = (mvhd_dur > 0xFFFFFFFFULL);
+    bool md_v1 = (mdhd_dur > 0xFFFFFFFFULL);
+
+    size_t tkhd_sz = tk_v1 ? 104 : 92;
+    size_t mdhd_sz = md_v1 ? 44 : 32;
+    size_t hdlr_sz = 37; /* 12 fullbox + 20 fields + "camm\0" */
+    size_t nmhd_sz = 12;
+    size_t dinf_sz = 36; /* 8 dinf + 16 dref + 12 url */
+    size_t stsd_sz = 32; /* 16 stsd + 16 camm entry */
+    size_t stts_sz = 16 + run_cnt * 8;
+    size_t stsc_sz = 28;
+    size_t stsz_sz = 20;
+    size_t co64_sz = 24;
+
+    size_t stbl_sz = 8 + stsd_sz + stts_sz + stsc_sz + stsz_sz + co64_sz;
+    size_t minf_sz = 8 + nmhd_sz + dinf_sz + stbl_sz;
+    size_t mdia_sz = 8 + mdhd_sz + hdlr_sz + minf_sz;
+    size_t trak_sz = 8 + tkhd_sz + mdia_sz;
+
+    uint8_t *buf = (uint8_t *)calloc(1, trak_sz);
+    if (!buf) return NULL;
+    uint8_t *p = buf;
+
+    /* trak */
+    put_be32(p, (uint32_t)trak_sz); memcpy(p + 4, "trak", 4); p += 8;
+
+    /* tkhd */
+    put_be32(p, (uint32_t)tkhd_sz); memcpy(p + 4, "tkhd", 4);
+    put_be32(p + 8, ((tk_v1 ? 1u : 0u) << 24) | 3u);
+    if (!tk_v1) {
+        put_be32(p + 20, tid);
+        put_be32(p + 28, (uint32_t)mvhd_dur);
+        put_be32(p + 48, 0x00010000u);
+        put_be32(p + 64, 0x00010000u);
+        put_be32(p + 80, 0x40000000u);
+    } else {
+        put_be32(p + 28, tid);
+        put_be64(p + 36, mvhd_dur);
+        put_be32(p + 60, 0x00010000u);
+        put_be32(p + 76, 0x00010000u);
+        put_be32(p + 92, 0x40000000u);
+    }
+    p += tkhd_sz;
+
+    /* mdia */
+    put_be32(p, (uint32_t)mdia_sz); memcpy(p + 4, "mdia", 4); p += 8;
+
+    /* mdhd (timescale = 1,000,000 Hz = 1 us ticks) */
+    put_be32(p, (uint32_t)mdhd_sz); memcpy(p + 4, "mdhd", 4);
+    put_be32(p + 8, (md_v1 ? 1u : 0u) << 24);
+    if (!md_v1) {
+        put_be32(p + 20, 1000000u);
+        put_be32(p + 24, (uint32_t)mdhd_dur);
+        put_be16(p + 28, 0x55C4u);
+    } else {
+        put_be32(p + 28, 1000000u);
+        put_be64(p + 32, mdhd_dur);
+        put_be16(p + 40, 0x55C4u);
+    }
+    p += mdhd_sz;
+
+    /* hdlr ('meta', "camm\0") */
+    put_be32(p, (uint32_t)hdlr_sz); memcpy(p + 4, "hdlr", 4);
+    memcpy(p + 16, "meta", 4);
+    memcpy(p + 32, "camm", 5);
+    p += hdlr_sz;
+
+    /* minf */
+    put_be32(p, (uint32_t)minf_sz); memcpy(p + 4, "minf", 4); p += 8;
+
+    /* nmhd */
+    put_be32(p, (uint32_t)nmhd_sz); memcpy(p + 4, "nmhd", 4); p += nmhd_sz;
+
+    /* dinf -> dref -> url (flags=1 self-contained) */
+    put_be32(p, (uint32_t)dinf_sz); memcpy(p + 4, "dinf", 4);
+    put_be32(p + 8, 28u); memcpy(p + 12, "dref", 4); put_be32(p + 20, 1u);
+    put_be32(p + 24, 12u); memcpy(p + 28, "url ", 4); put_be32(p + 32, 1u);
+    p += dinf_sz;
+
+    /* stbl */
+    put_be32(p, (uint32_t)stbl_sz); memcpy(p + 4, "stbl", 4); p += 8;
+
+    /* stsd -> 1x 'camm' entry (camm_pos - 16 == "stsd" for telemetry-parser detect()) */
+    put_be32(p, (uint32_t)stsd_sz); memcpy(p + 4, "stsd", 4);
+    put_be32(p + 12, 1u);
+    put_be32(p + 16, 16u); memcpy(p + 20, "camm", 4); put_be16(p + 30, 1u);
+    p += stsd_sz;
+
+    /* stts */
+    put_be32(p, (uint32_t)stts_sz); memcpy(p + 4, "stts", 4);
+    put_be32(p + 12, (uint32_t)run_cnt);
+    p += 16;
+    for (size_t i = 0; i < run_cnt; i++) {
+        put_be32(p, runs[i].count);
+        put_be32(p + 4, runs[i].delta);
+        p += 8;
+    }
+
+    /* stsc: 1 chunk holding all n_samples */
+    put_be32(p, (uint32_t)stsc_sz); memcpy(p + 4, "stsc", 4);
+    put_be32(p + 12, 1u);
+    put_be32(p + 16, 1u);
+    put_be32(p + 20, (uint32_t)n_samples);
+    put_be32(p + 24, 1u);
+    p += stsc_sz;
+
+    /* stsz: constant 16-byte CAMM packets */
+    put_be32(p, (uint32_t)stsz_sz); memcpy(p + 4, "stsz", 4);
+    put_be32(p + 12, 16u);
+    put_be32(p + 16, (uint32_t)n_samples);
+    p += stsz_sz;
+
+    /* co64: 64-bit safe chunk offset */
+    put_be32(p, (uint32_t)co64_sz); memcpy(p + 4, "co64", 4);
+    put_be32(p + 12, 1u);
+    put_be64(p + 16, camm_payload_off);
+
+    *out_sz = trak_sz;
+    return buf;
+}
+
+static void pack_camm_pkt(uint8_t dst[16], uint16_t type, float sx, float sy, float sz) {
+    /*
+     * Garnet rear sensor (sensorOrientation=90) raw pixels have canonical Gyroflow
+     * orientation "XYZ". telemetry-parser's CAMM parser hardcodes imu_orientation="yxz"
+     * (mapping [cx,cy,cz] -> [-cy,-cx,-cz]), so pre-rotate [sx,sy,sz] -> [-sy,-sx,-sz].
+     */
+    put_le16(dst + 0, 0);
+    put_le16(dst + 2, type);
+    put_le_f32(dst + 4, -sy);
+    put_le_f32(dst + 8, -sx);
+    put_le_f32(dst + 12, -sz);
+}
+
+/*
+ * Embed Google CAMM track directly into mp4_path without touching video/audio mdat.
+ * Returns: 1 = embedded (or already present), 0 = permanent failure, -2 = moov not ready yet.
+ */
+static int embed_camm_into_mp4(const char *mp4_path, FILE *rec_fp, uint64_t n_recs,
+                               uint64_t *samples_out) {
+    int fd = open(mp4_path, O_RDWR);
+    if (fd < 0) {
+        dlog("[camm] open(%s): %s\n", mp4_path, strerror(errno));
+        return 0;
+    }
+
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size < 64) {
         close(fd);
-        return -1;
+        return -2;
     }
-    uint64_t fsz = (uint64_t)st.st_size;
-    uint64_t off = 0;
-    int rot = -1;
+    uint64_t orig_sz = (uint64_t)st.st_size;
 
-    while (off + 8 <= fsz) {
+    uint8_t magic[8];
+    if (!pread_all(fd, magic, 8, 0) || memcmp(magic + 4, "ftyp", 4) != 0) {
+        close(fd);
+        return 0;
+    }
+
+    /* Locate top-level 'moov' */
+    uint64_t off = 0, moov_off = 0, moov_sz = 0, moov_hsz = 0;
+    bool found_moov = false;
+    while (off + 8 <= orig_sz) {
         uint32_t typ;
         uint64_t bsz, hsz;
-        if (!read_box_hdr(fd, off, fsz, &typ, &bsz, &hsz)) break;
+        if (!read_box_hdr(fd, off, orig_sz, &typ, &bsz, &hsz)) break;
         if (typ == 0x6D6F6F76u) { /* 'moov' */
-            uint64_t moov_end = off + bsz;
-            uint64_t coff = off + hsz;
-            while (coff + 8 <= moov_end) {
-                uint32_t ctyp;
-                uint64_t csz, chsz;
-                if (!read_box_hdr(fd, coff, moov_end, &ctyp, &csz, &chsz)) break;
-                if (ctyp == 0x7472616Bu) { /* 'trak' */
-                    uint64_t trak_end = coff + csz;
-                    uint64_t toff = coff + chsz;
-                    while (toff + 8 <= trak_end) {
-                        uint32_t ttyp;
-                        uint64_t tsz, thsz;
-                        if (!read_box_hdr(fd, toff, trak_end, &ttyp, &tsz, &thsz)) break;
-                        if (ttyp == 0x746B6864u && tsz >= thsz + 84) { /* 'tkhd' */
-                            uint8_t tk[100];
-                            size_t rlen = tsz - thsz;
-                            if (rlen > sizeof(tk)) rlen = sizeof(tk);
-                            if (pread(fd, tk, rlen, (off_t)(toff + thsz)) == (ssize_t)rlen) {
-                                uint8_t ver = tk[0];
-                                size_t moff = (ver == 0) ? 40 : 52;
-                                if (moff + 44 <= rlen) {
-                                    uint32_t w = be32(tk + moff + 36) >> 16;
-                                    uint32_t h = be32(tk + moff + 40) >> 16;
-                                    if (w > 0 && h > 0) {
-                                        int32_t a = sbe32(tk + moff + 0) >> 16;
-                                        int32_t b = sbe32(tk + moff + 4) >> 16;
-                                        int32_t c = sbe32(tk + moff + 12) >> 16;
-                                        int32_t d = sbe32(tk + moff + 16) >> 16;
-                                        if (a == 1 && b == 0 && c == 0 && d == 1) rot = 0;
-                                        else if (a == 0 && b == 1 && c == -1 && d == 0) rot = 90;
-                                        else if (a == -1 && b == 0 && c == 0 && d == -1) rot = 180;
-                                        else if (a == 0 && b == -1 && c == 1 && d == 0) rot = 270;
-                                        close(fd);
-                                        return rot;
-                                    }
-                                }
-                            }
-                        }
-                        toff += tsz;
-                    }
-                }
-                coff += csz;
-            }
+            moov_off = off;
+            moov_sz = bsz;
+            moov_hsz = hsz;
+            found_moov = true;
             break;
         }
         off += bsz;
     }
-    close(fd);
-    return rot;
-}
-
-/* Map garnet rear camera MP4 tkhd rotation (sensor.orientation=90) to Gyroflow orientation */
-static const char *orientation_for_rot(int rot, float ax, float ay, bool has_acc) {
-    switch (rot) {
-        case 0:   return "XYZ"; /* Natural landscape (top LEFT) */
-        case 90:  return "YxZ"; /* Portrait upright (top UP) */
-        case 180: return "xyZ"; /* Reverse landscape (top RIGHT) */
-        case 270: return "yXZ"; /* Portrait upside-down (top DOWN) */
-        default: break;
+    if (!found_moov) {
+        close(fd);
+        return -2;
     }
-    if (has_acc) {
-        float abx = fabsf(ax), aby = fabsf(ay);
-        if (abx >= 0.35f || aby >= 0.35f) {
-            if (abx >= aby) return (ax >= 0.0f) ? "XYZ" : "xyZ";
-            return (ay >= 0.0f) ? "YxZ" : "yXZ";
+    if (moov_sz < moov_hsz + 16 || moov_sz > MAX_MOOV_BYTES) {
+        close(fd);
+        return 0;
+    }
+
+    size_t moov_body_len = (size_t)(moov_sz - moov_hsz);
+    uint8_t *orig_moov = (uint8_t *)malloc(moov_body_len);
+    if (!orig_moov) {
+        close(fd);
+        return 0;
+    }
+    if (!pread_all(fd, orig_moov, moov_body_len, moov_off + moov_hsz)) {
+        free(orig_moov);
+        close(fd);
+        return 0;
+    }
+
+    struct moov_info mi;
+    parse_moov_info(orig_moov, moov_body_len, &mi);
+    if (mi.has_camm) {
+        free(orig_moov);
+        close(fd);
+        return 1;
+    }
+    if (!mi.has_mvhd) {
+        free(orig_moov);
+        close(fd);
+        return 0;
+    }
+
+    /* Pass 1 over binary temp log: build RLE stts & sample count */
+    struct stts_run *runs = NULL;
+    size_t run_cnt = 0, run_cap = 0;
+    uint64_t n_samples = 0;
+    uint64_t prev_t_us = 0;
+    bool has_prev = false;
+
+    rewind(rec_fp);
+    struct imu_rec rbuf[512];
+    uint64_t seen = 0;
+    while (seen < n_recs) {
+        size_t want = (n_recs - seen > 512) ? 512 : (size_t)(n_recs - seen);
+        size_t got = fread(rbuf, sizeof(struct imu_rec), want, rec_fp);
+        if (got == 0) break;
+        for (size_t i = 0; i < got; i++) {
+            uint64_t t = rbuf[i].t_us;
+            if (rbuf[i].flags & 1u) {
+                /* Accel at t, Gyro at t + 1 us (strictly monotonic positive stts) */
+                if (!has_prev) {
+                    prev_t_us = 0;
+                    has_prev = true;
+                } else {
+                    uint64_t d64 = (t > prev_t_us) ? (t - prev_t_us) : 1ULL;
+                    uint32_t d = (d64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)d64;
+                    if (!stts_push(&runs, &run_cnt, &run_cap, d)) goto fail_mem;
+                    prev_t_us += d;
+                }
+                if (!stts_push(&runs, &run_cnt, &run_cap, 1u)) goto fail_mem;
+                prev_t_us += 1ULL;
+                n_samples += 2;
+            } else {
+                if (!has_prev) {
+                    prev_t_us = 0;
+                    has_prev = true;
+                } else {
+                    uint64_t d64 = (t > prev_t_us) ? (t - prev_t_us) : 1ULL;
+                    uint32_t d = (d64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)d64;
+                    if (!stts_push(&runs, &run_cnt, &run_cap, d)) goto fail_mem;
+                    prev_t_us += d;
+                }
+                n_samples += 1;
+            }
+        }
+        seen += got;
+    }
+    if (n_samples < 60 || n_samples > 0xFFFFFFFFULL) {
+    fail_mem:
+        free(runs);
+        free(orig_moov);
+        close(fd);
+        return 0;
+    }
+    if (!stts_push(&runs, &run_cnt, &run_cap, SAMPLE_PERIOD_US)) {
+        free(runs);
+        free(orig_moov);
+        close(fd);
+        return 0;
+    }
+    uint64_t mdhd_dur = prev_t_us + SAMPLE_PERIOD_US;
+
+    bool moov_at_eof = (moov_off + moov_sz == orig_sz);
+    uint64_t write_off = moov_at_eof ? moov_off : orig_sz;
+    uint64_t camm_payload_sz = n_samples * 16ULL;
+    uint64_t mdat_hdr_sz = (8ULL + camm_payload_sz > 0xFFFFFFFFULL) ? 16ULL : 8ULL;
+    uint64_t new_mdat_sz = mdat_hdr_sz + camm_payload_sz;
+    uint64_t camm_payload_off = write_off + mdat_hdr_sz;
+
+    uint32_t new_tid = (mi.next_tid > mi.max_tid) ? mi.next_tid : (mi.max_tid + 1u);
+    size_t trak_sz = 0;
+    uint8_t *trak = build_camm_trak(new_tid, mi.mvhd_dur, mdhd_dur,
+                                    n_samples, camm_payload_off, runs, run_cnt, &trak_sz);
+    free(runs);
+    runs = NULL;
+    if (!trak) {
+        free(orig_moov);
+        close(fd);
+        return 0;
+    }
+
+    uint64_t new_moov_sz = 8ULL + (uint64_t)moov_body_len + (uint64_t)trak_sz;
+    if (new_moov_sz > 0xFFFFFFFFULL) {
+        free(trak);
+        free(orig_moov);
+        close(fd);
+        return 0;
+    }
+
+    /* Check free disk space (+8 MB headroom) before touching file */
+    struct statvfs vfs;
+    if (fstatvfs(fd, &vfs) == 0) {
+        uint64_t avail = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
+        uint64_t need = new_mdat_sz + new_moov_sz + (8ULL * 1024ULL * 1024ULL);
+        if (avail < need) {
+            dlog("[camm] low space avail=%" PRIu64 " need=%" PRIu64 "\n", avail, need);
+            free(trak);
+            free(orig_moov);
+            close(fd);
+            return 0;
         }
     }
-    return "XYZ";
+
+    uint64_t final_sz = write_off + new_mdat_sz + new_moov_sz;
+    if (final_sz > orig_sz) {
+        if (fallocate(fd, 0, (off_t)orig_sz, (off_t)(final_sz - orig_sz)) != 0 &&
+            errno == ENOSPC) {
+            free(trak);
+            free(orig_moov);
+            close(fd);
+            return 0;
+        }
+    }
+
+    /* Patch mvhd.next_track_ID (remember original for rollback on write error) */
+    uint32_t saved_ntid = be32(orig_moov + mi.mvhd_ntid_off);
+    put_be32(orig_moov + mi.mvhd_ntid_off, new_tid + 1u);
+
+    /* Write new mdat header */
+    uint8_t mdat_hdr[16];
+    if (mdat_hdr_sz == 8) {
+        put_be32(mdat_hdr, (uint32_t)new_mdat_sz);
+        memcpy(mdat_hdr + 4, "mdat", 4);
+    } else {
+        put_be32(mdat_hdr, 1u);
+        memcpy(mdat_hdr + 4, "mdat", 4);
+        put_be64(mdat_hdr + 8, new_mdat_sz);
+    }
+
+    bool ok = pwrite_all(fd, mdat_hdr, (size_t)mdat_hdr_sz, write_off);
+    uint64_t cur_off = write_off + mdat_hdr_sz;
+
+    /* Pass 2: stream packed 16-byte CAMM samples in 64 KB chunks */
+    if (ok) {
+        uint8_t io[65536];
+        size_t io_used = 0;
+        rewind(rec_fp);
+        uint64_t wrote_recs = 0;
+        while (ok && wrote_recs < seen) {
+            size_t want = (seen - wrote_recs > 512) ? 512 : (size_t)(seen - wrote_recs);
+            size_t got = fread(rbuf, sizeof(struct imu_rec), want, rec_fp);
+            if (got == 0) break;
+            for (size_t i = 0; i < got; i++) {
+                if (io_used + 32 > sizeof(io)) {
+                    ok = pwrite_all(fd, io, io_used, cur_off);
+                    if (!ok) break;
+                    cur_off += io_used;
+                    io_used = 0;
+                }
+                if (rbuf[i].flags & 1u) {
+                    pack_camm_pkt(io + io_used, 3u, rbuf[i].ax, rbuf[i].ay, rbuf[i].az);
+                    io_used += 16;
+                }
+                pack_camm_pkt(io + io_used, 2u, rbuf[i].gx, rbuf[i].gy, rbuf[i].gz);
+                io_used += 16;
+            }
+            wrote_recs += got;
+        }
+        if (ok && io_used > 0) {
+            ok = pwrite_all(fd, io, io_used, cur_off);
+            cur_off += io_used;
+        }
+    }
+
+    /* Write new moov (header + patched original children + camm trak) */
+    if (ok) {
+        uint8_t moov_hdr[8];
+        put_be32(moov_hdr, (uint32_t)new_moov_sz);
+        memcpy(moov_hdr + 4, "moov", 4);
+        ok = pwrite_all(fd, moov_hdr, 8, cur_off) &&
+             pwrite_all(fd, orig_moov, moov_body_len, cur_off + 8) &&
+             pwrite_all(fd, trak, trak_sz, cur_off + 8 + moov_body_len);
+    }
+
+    if (ok) {
+        fsync(fd);
+        if (!moov_at_eof) {
+            /* Faststart MP4: atomically mark old moov as 'free' after new EOF moov is synced */
+            (void)pwrite_all(fd, "free", 4, moov_off + 4);
+            fsync(fd);
+        }
+    } else if (moov_at_eof) {
+        /* Rollback: restore bit-identical original moov & file size */
+        put_be32(orig_moov + mi.mvhd_ntid_off, saved_ntid);
+        uint8_t old_hdr[16];
+        if (moov_hsz == 8) {
+            put_be32(old_hdr, (uint32_t)moov_sz);
+            memcpy(old_hdr + 4, "moov", 4);
+        } else {
+            put_be32(old_hdr, 1u);
+            memcpy(old_hdr + 4, "moov", 4);
+            put_be64(old_hdr + 8, moov_sz);
+        }
+        (void)pwrite_all(fd, old_hdr, (size_t)moov_hsz, moov_off);
+        (void)pwrite_all(fd, orig_moov, moov_body_len, moov_off + moov_hsz);
+        (void)ftruncate(fd, (off_t)orig_sz);
+        fsync(fd);
+    }
+
+    free(trak);
+    free(orig_moov);
+    close(fd);
+    if (ok && samples_out) *samples_out = n_samples;
+    return ok ? 1 : 0;
+}
+
+static void match_dir_attrs(const char *path, const char *ref_dir) {
+    struct stat st;
+    if (stat(ref_dir, &st) == 0) {
+        (void)chown(path, st.st_uid, st.st_gid);
+        (void)chmod(path, 0660);
+    }
+    char ctx[256];
+    ssize_t clen = getxattr(ref_dir, "security.selinux", ctx, sizeof(ctx));
+    if (clen > 0)
+        (void)setxattr(path, "security.selinux", ctx, (size_t)clen, 0);
+}
+
+/* Optional / fallback .gcsv writer from the binary imu_rec stream */
+static bool write_gcsv_from_recs(FILE *rec_fp, uint64_t n_recs, time_t ts,
+                                 const char *out_dir, const char *watch_dir,
+                                 bool using_fuse, const char *final_mp4) {
+    char base[256];
+    snprintf(base, sizeof(base), "%s", final_mp4);
+    char *dot = strrchr(base, '.');
+    if (dot) *dot = '\0';
+
+    char tmp_path[512], final_gcsv[512];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.garnet_gyrolog_gcsv_%d.tmp", out_dir, (int)getpid());
+    snprintf(final_gcsv, sizeof(final_gcsv), "%s/%s.gcsv", out_dir, base);
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0660);
+    if (fd < 0) return false;
+    FILE *fp = fdopen(fd, "w");
+    if (!fp) {
+        close(fd);
+        unlink(tmp_path);
+        return false;
+    }
+    char buf[16384];
+    setvbuf(fp, buf, _IOFBF, sizeof(buf));
+
+    fprintf(fp,
+            "GYROFLOW IMU LOG\n"
+            "version,1.3\n"
+            "id,garnet_lsm6dso\n"
+            "orientation,XYZ\n"
+            "note,Garnet Cam Tweaks 200Hz\n"
+            "fwversion,v3.0\n"
+            "timestamp,%lld\n"
+            "vendor,Xiaomi_Garnet\n"
+            "videofilename,%s\n"
+            "lensprofile,Xiaomi/garnet\n"
+            "tscale,0.000001\n"
+            "gscale,1.0\n"
+            "ascale,1.0\n"
+            "t,gx,gy,gz,ax,ay,az\n",
+            (long long)ts, final_mp4);
+
+    rewind(rec_fp);
+    struct imu_rec rbuf[512];
+    uint64_t seen = 0;
+    while (seen < n_recs) {
+        size_t want = (n_recs - seen > 512) ? 512 : (size_t)(n_recs - seen);
+        size_t got = fread(rbuf, sizeof(struct imu_rec), want, rec_fp);
+        if (got == 0) break;
+        for (size_t i = 0; i < got; i++) {
+            fprintf(fp, "%" PRIu64 ",%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",
+                    rbuf[i].t_us,
+                    rbuf[i].gx, rbuf[i].gy, rbuf[i].gz,
+                    rbuf[i].ax * INV_G, rbuf[i].ay * INV_G, rbuf[i].az * INV_G);
+        }
+        seen += got;
+    }
+
+    fflush(fp);
+    fsync(fileno(fp));
+    fclose(fp);
+
+    if (rename(tmp_path, final_gcsv) != 0) {
+        unlink(tmp_path);
+        return false;
+    }
+    if (!using_fuse) match_dir_attrs(final_gcsv, watch_dir);
+    return true;
 }
 
 struct sensor_ctx {
@@ -351,7 +957,6 @@ static bool sensor_start(struct sensor_ctx *sc, ALooper *looper) {
 
     int rc = ASensorEventQueue_registerSensor(sc->queue, sc->gyro, SAMPLE_PERIOD_US, 0);
     if (rc < 0) {
-        /* Self-heal once if SensorService restarted */
         ASensorManager_destroyEventQueue(sc->mgr, sc->queue);
         sc->queue = NULL;
         sc->mgr = NULL;
@@ -384,8 +989,6 @@ struct session {
     bool using_fuse;
     FILE *fp;
     char io_buf[16384];
-    long orient_off;
-    long rows_off;
     time_t wall_ts;
     int64_t start_ms;
     int64_t zero_close_ms;
@@ -395,50 +998,9 @@ struct session {
     int64_t last_gyro_ns;
     uint64_t samples;
     float last_ax, last_ay, last_az;
-    float init_ax, init_ay;
     bool has_acc;
-    bool has_init_acc;
     uint8_t pre_acc_skips;
 };
-
-static int write_gcsv_header(FILE *fp, const char *orient, time_t ts,
-                             const char *video_name, long *orient_off_out) {
-    if (fprintf(fp,
-                "GYROFLOW IMU LOG\n"
-                "version,1.3\n"
-                "id,garnet_lsm6dso\n"
-                "orientation,") < 0)
-        return -1;
-    fflush(fp);
-    if (orient_off_out) *orient_off_out = ftell(fp);
-    if (fprintf(fp,
-                "%.3s\n"
-                "note,Garnet Cam Tweaks 200Hz\n"
-                "fwversion,v3.0\n"
-                "timestamp,%lld\n"
-                "vendor,Xiaomi_Garnet\n"
-                "videofilename,%s\n"
-                "lensprofile,Xiaomi/garnet\n"
-                "tscale,0.000000001\n"
-                "gscale,1.0\n"
-                "ascale,1.0\n"
-                "t,gx,gy,gz,ax,ay,az\n",
-                orient, (long long)ts, video_name) < 0)
-        return -1;
-    return 0;
-}
-
-static void match_dir_attrs(const char *path, const char *ref_dir) {
-    struct stat st;
-    if (stat(ref_dir, &st) == 0) {
-        (void)chown(path, st.st_uid, st.st_gid);
-        (void)chmod(path, 0660);
-    }
-    char ctx[256];
-    ssize_t clen = getxattr(ref_dir, "security.selinux", ctx, sizeof(ctx));
-    if (clen > 0)
-        (void)setxattr(path, "security.selinux", ctx, (size_t)clen, 0);
-}
 
 static void sweep_stale_tmps(const char *dir) {
     DIR *dp = opendir(dir);
@@ -477,7 +1039,6 @@ static bool begin_session(struct session *s, struct sensor_ctx *sc, ALooper *loo
     derive_final_mp4_name(name, s->pred_mp4, sizeof(s->pred_mp4));
     s->wall_ts = time(NULL);
 
-    /* Prefer FUSE /sdcard/DCIM/Camera so MediaProvider sets exact UID/SELinux/cache */
     if (strcmp(watch_dir, WATCH_DIR_LOWER) == 0 && access(OUT_DIR_FUSE, W_OK | X_OK) == 0) {
         snprintf(s->out_dir, sizeof(s->out_dir), "%s", OUT_DIR_FUSE);
         s->using_fuse = true;
@@ -486,12 +1047,10 @@ static bool begin_session(struct session *s, struct sensor_ctx *sc, ALooper *loo
         s->using_fuse = false;
     }
 
-    snprintf(s->tmp_path, sizeof(s->tmp_path), "%s/.garnet_gyrolog_%d.tmp",
-             s->out_dir, (int)getpid());
-    int fd = open(s->tmp_path, O_RDWR | O_CREAT | O_TRUNC, 0660);
-    if (fd < 0 && s->using_fuse) {
-        snprintf(s->out_dir, sizeof(s->out_dir), "%s", watch_dir);
-        s->using_fuse = false;
+    /* Keep temp binary stream in /data/local/tmp to avoid MediaStore/DCIM churn */
+    snprintf(s->tmp_path, sizeof(s->tmp_path), "/data/local/tmp/.garnet_gyrolog_%d.tmp", (int)getpid());
+    int fd = open(s->tmp_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
         snprintf(s->tmp_path, sizeof(s->tmp_path), "%s/.garnet_gyrolog_%d.tmp",
                  s->out_dir, (int)getpid());
         fd = open(s->tmp_path, O_RDWR | O_CREAT | O_TRUNC, 0660);
@@ -501,7 +1060,7 @@ static bool begin_session(struct session *s, struct sensor_ctx *sc, ALooper *loo
         s->tmp_path[0] = '\0';
         return false;
     }
-    s->fp = fdopen(fd, "w+");
+    s->fp = fdopen(fd, "w+b");
     if (!s->fp) {
         close(fd);
         unlink(s->tmp_path);
@@ -509,13 +1068,6 @@ static bool begin_session(struct session *s, struct sensor_ctx *sc, ALooper *loo
         return false;
     }
     setvbuf(s->fp, s->io_buf, _IOFBF, sizeof(s->io_buf));
-
-    if (write_gcsv_header(s->fp, "XYZ", s->wall_ts, s->pred_mp4, &s->orient_off) != 0) {
-        abort_session(s, sc);
-        return false;
-    }
-    fflush(s->fp);
-    s->rows_off = ftell(s->fp);
 
     if (!sensor_start(sc, looper)) {
         dlog("[err] sensor_start failed\n");
@@ -536,15 +1088,11 @@ static void drain_sensors(struct session *s, struct sensor_ctx *sc) {
         for (ssize_t i = 0; i < n; i++) {
             int t = ev[i].type;
             if (t == sc->accel_type) {
-                s->last_ax = ev[i].data[0] * INV_G;
-                s->last_ay = ev[i].data[1] * INV_G;
-                s->last_az = ev[i].data[2] * INV_G;
+                /* Keep raw m/s^2 for CAMM (converted by INV_G only if .gcsv is written) */
+                s->last_ax = ev[i].data[0];
+                s->last_ay = ev[i].data[1];
+                s->last_az = ev[i].data[2];
                 s->has_acc = true;
-                if (!s->has_init_acc) {
-                    s->init_ax = s->last_ax;
-                    s->init_ay = s->last_ay;
-                    s->has_init_acc = true;
-                }
             } else if (t == sc->gyro_type) {
                 if (!s->has_acc && sc->accel && s->pre_acc_skips < 4) {
                     s->pre_acc_skips++;
@@ -556,12 +1104,17 @@ static void drain_sensors(struct session *s, struct sensor_ctx *sc) {
                 if (s->samples == 0)
                     s->t0_ns = ts;
                 s->last_gyro_ns = ts;
-                int64_t t_rel = ts - s->t0_ns;
-                float gx = ev[i].data[0];
-                float gy = ev[i].data[1];
-                float gz = ev[i].data[2];
-                fprintf(s->fp, "%" PRId64 ",%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",
-                        t_rel, gx, gy, gz, s->last_ax, s->last_ay, s->last_az);
+
+                struct imu_rec rec;
+                rec.t_us = (uint64_t)(ts - s->t0_ns) / 1000ULL;
+                rec.gx = ev[i].data[0];
+                rec.gy = ev[i].data[1];
+                rec.gz = ev[i].data[2];
+                rec.ax = s->last_ax;
+                rec.ay = s->last_ay;
+                rec.az = s->last_az;
+                rec.flags = s->has_acc ? 1u : 0u;
+                fwrite(&rec, sizeof(rec), 1, s->fp);
                 s->samples++;
             }
         }
@@ -580,89 +1133,80 @@ static void finalize_session(struct session *s, struct sensor_ctx *sc,
         abort_session(s, sc);
         return;
     }
+    fflush(s->fp);
 
+    /* Prefer FUSE path so Android MediaProvider updates cached st_size immediately */
     char mp4_path[512];
-    snprintf(mp4_path, sizeof(mp4_path), "%s/%s", watch_dir, final_mp4);
+    snprintf(mp4_path, sizeof(mp4_path), "%s/%s", s->out_dir, final_mp4);
     struct stat mp4_st;
     if (stat(mp4_path, &mp4_st) != 0 || !S_ISREG(mp4_st.st_mode) || mp4_st.st_size < 4096) {
-        dlog("[skip] missing/empty mp4 (%s), avoiding orphan .gcsv\n", final_mp4);
-        abort_session(s, sc);
-        return;
-    }
-    int rot = read_mp4_rotation(mp4_path);
-    const char *orient = orientation_for_rot(rot, s->init_ax, s->init_ay, s->has_init_acc);
-
-    /* Final .gcsv path matching exact basename of final_mp4 */
-    char base[256];
-    snprintf(base, sizeof(base), "%s", final_mp4);
-    char *dot = strrchr(base, '.');
-    if (dot) *dot = '\0';
-    char final_gcsv[512];
-    snprintf(final_gcsv, sizeof(final_gcsv), "%s/%s.gcsv", s->out_dir, base);
-
-    fflush(s->fp);
-    int fd = fileno(s->fp);
-
-    if (strcmp(final_mp4, s->pred_mp4) == 0 && s->orient_off > 0) {
-        /* Exact fast path: patch 3-byte orientation in-place */
-        (void)pwrite(fd, orient, 3, (off_t)s->orient_off);
-        fsync(fd);
-        fclose(s->fp);
-        s->fp = NULL;
-    } else {
-        /* Final filename differed from predicted name: rewrite clean header + stream rows */
-        char rw_path[512];
-        snprintf(rw_path, sizeof(rw_path), "%s/.garnet_gyrolog_rw_%d.tmp",
-                 s->out_dir, (int)getpid());
-        int rfd = open(rw_path, O_WRONLY | O_CREAT | O_TRUNC, 0660);
-        if (rfd >= 0) {
-            FILE *rfp = fdopen(rfd, "w");
-            if (rfp) {
-                char rbuf[16384];
-                setvbuf(rfp, rbuf, _IOFBF, sizeof(rbuf));
-                write_gcsv_header(rfp, orient, s->wall_ts, final_mp4, NULL);
-                fseek(s->fp, s->rows_off, SEEK_SET);
-                char cp[16384];
-                size_t n;
-                while ((n = fread(cp, 1, sizeof(cp), s->fp)) > 0)
-                    fwrite(cp, 1, n, rfp);
-                fflush(rfp);
-                fsync(fileno(rfp));
-                fclose(rfp);
-                fclose(s->fp);
-                s->fp = NULL;
-                unlink(s->tmp_path);
-                snprintf(s->tmp_path, sizeof(s->tmp_path), "%s", rw_path);
-            } else {
-                close(rfd);
-                unlink(rw_path);
-                fclose(s->fp);
-                s->fp = NULL;
-            }
-        } else {
-            (void)pwrite(fd, orient, 3, (off_t)s->orient_off);
-            fsync(fd);
-            fclose(s->fp);
-            s->fp = NULL;
+        snprintf(mp4_path, sizeof(mp4_path), "%s/%s", watch_dir, final_mp4);
+        if (stat(mp4_path, &mp4_st) != 0 || !S_ISREG(mp4_st.st_mode) || mp4_st.st_size < 4096) {
+            dlog("[skip] missing/empty mp4 (%s)\n", final_mp4);
+            abort_session(s, sc);
+            return;
         }
     }
 
-    if (rename(s->tmp_path, final_gcsv) != 0) {
-        dlog("[err] rename(%s -> %s): %s\n", s->tmp_path, final_gcsv, strerror(errno));
-        unlink(s->tmp_path);
-    } else {
-        if (!s->using_fuse)
-            match_dir_attrs(final_gcsv, watch_dir);
-        double dur_s = (s->samples > 1) ? (double)(s->last_gyro_ns - s->t0_ns) * 1e-9 : 0.0;
-        double hz = (dur_s > 0.0) ? (double)(s->samples - 1) / dur_s : 0.0;
-        dlog("[done] %s (%" PRIu64 " samples, %.2fs, %.1fHz, rot=%d, orient=%s)\n",
-             final_gcsv, s->samples, dur_s, hz, rot, orient);
+    uint64_t camm_samples = 0;
+    int rc = 0;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        rc = embed_camm_into_mp4(mp4_path, s->fp, s->samples, &camm_samples);
+        if (rc != -2) break;
+        usleep(100000); /* 100ms wait if moov is still flushing */
     }
 
-    s->tmp_path[0] = '\0';
+    bool want_gcsv = (rc <= 0) || prop_is_true(GCSV_PROP);
+    bool gcsv_ok = false;
+    if (want_gcsv) {
+        gcsv_ok = write_gcsv_from_recs(s->fp, s->samples, s->wall_ts,
+                                       s->out_dir, watch_dir, s->using_fuse, final_mp4);
+    }
+
+    double dur_s = (s->samples > 1) ? (double)(s->last_gyro_ns - s->t0_ns) * 1e-9 : 0.0;
+    double hz = (dur_s > 0.0) ? (double)(s->samples - 1) / dur_s : 0.0;
+    dlog("[done] %s camm=%s(%" PRIu64 " pkts) gcsv=%d ticks=%" PRIu64 " dur=%.2fs %.1fHz\n",
+         mp4_path, rc == 1 ? "ok" : "fail", camm_samples, gcsv_ok ? 1 : 0, s->samples, dur_s, hz);
+
+    fclose(s->fp);
+    s->fp = NULL;
+    if (s->tmp_path[0]) {
+        unlink(s->tmp_path);
+        s->tmp_path[0] = '\0';
+    }
     s->active_name[0] = '\0';
     s->move_cookie = 0;
     s->st = ST_IDLE;
+}
+
+static int check_mp4_cli(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { perror("open"); return 1; }
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return 1; }
+    uint64_t fsz = (uint64_t)st.st_size, off = 0;
+    while (off + 8 <= fsz) {
+        uint32_t typ;
+        uint64_t bsz, hsz;
+        if (!read_box_hdr(fd, off, fsz, &typ, &bsz, &hsz)) break;
+        if (typ == 0x6D6F6F76u && bsz >= hsz + 16 && bsz <= MAX_MOOV_BYTES) {
+            size_t blen = (size_t)(bsz - hsz);
+            uint8_t *buf = (uint8_t *)malloc(blen);
+            if (buf && pread_all(fd, buf, blen, off + hsz)) {
+                struct moov_info mi;
+                parse_moov_info(buf, blen, &mi);
+                printf("size=%" PRIu64 " moov_eof=%d rot=%d tracks=%u has_camm=%d\n",
+                       fsz, (off + bsz == fsz) ? 1 : 0, mi.video_rot, mi.max_tid, mi.has_camm ? 1 : 0);
+            }
+            free(buf);
+            close(fd);
+            return 0;
+        }
+        off += bsz;
+    }
+    close(fd);
+    printf("no moov found\n");
+    return 1;
 }
 
 static int run_selftest(int secs) {
@@ -708,9 +1252,9 @@ static int run_selftest(int secs) {
                         sum_gz += ev[i].data[2];
                         g_cnt++;
                     } else if (ev[i].type == sc.accel_type) {
-                        sum_ax += ev[i].data[0] * INV_G;
-                        sum_ay += ev[i].data[1] * INV_G;
-                        sum_az += ev[i].data[2] * INV_G;
+                        sum_ax += ev[i].data[0];
+                        sum_ay += ev[i].data[1];
+                        sum_az += ev[i].data[2];
                         a_cnt++;
                     }
                 }
@@ -735,7 +1279,7 @@ static int run_selftest(int secs) {
         printf("MEAN_GYRO_RADS=(%.6f, %.6f, %.6f)\n",
                sum_gx / g_cnt, sum_gy / g_cnt, sum_gz / g_cnt);
     if (a_cnt > 0)
-        printf("MEAN_ACCEL_G=(%.6f, %.6f, %.6f)\n",
+        printf("MEAN_ACCEL_MS2=(%.6f, %.6f, %.6f)\n",
                sum_ax / a_cnt, sum_ay / a_cnt, sum_az / a_cnt);
     return (g_cnt >= (uint64_t)secs * 150 && non_mono == 0) ? 0 : 1;
 }
@@ -779,7 +1323,6 @@ static void handle_inotify(int ifd, const char *watch_dir,
                     struct stat st;
                     snprintf(full, sizeof(full), "%s/%s", watch_dir, name);
                     if (stat(full, &st) == 0 && st.st_size < 1024) {
-                        /* Empty file created by MediaStore.insert() before MediaRecorder opens it */
                         s->zero_close_ms = now_ms();
                         dlog("[rec] ignoring premature 0B close on %s\n", name);
                     } else {
@@ -823,9 +1366,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--selftest") == 0 && i + 1 < argc) {
             selftest_secs = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--check-mp4") == 0 && i + 1 < argc) {
-            int rot = read_mp4_rotation(argv[++i]);
-            printf("rot=%d orient=%s\n", rot, orientation_for_rot(rot, 0, 0, false));
-            return 0;
+            return check_mp4_cli(argv[++i]);
         }
     }
 
@@ -836,7 +1377,6 @@ int main(int argc, char **argv) {
     if (selftest_secs > 0)
         return run_selftest(selftest_secs);
 
-    /* Single-instance lock */
     int lock_fd = open(LOCK_PATH, O_CREAT | O_RDWR, 0600);
     if (lock_fd >= 0) {
         if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
@@ -846,7 +1386,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Wait cleanly for FBE unlock / DCIM/Camera directory availability */
     while (!g_stop) {
         struct stat st;
         if (stat(watch_dir, &st) == 0 && S_ISDIR(st.st_mode))
@@ -855,6 +1394,7 @@ int main(int argc, char **argv) {
     }
     if (g_stop) return 0;
 
+    sweep_stale_tmps("/data/local/tmp");
     sweep_stale_tmps(watch_dir);
     if (strcmp(watch_dir, WATCH_DIR_LOWER) == 0 && access(OUT_DIR_FUSE, W_OK | X_OK) == 0)
         sweep_stale_tmps(OUT_DIR_FUSE);
@@ -884,7 +1424,6 @@ int main(int argc, char **argv) {
     dlog("[init] watching %s (enabled=%d)\n", watch_dir, is_enabled());
 
     while (!g_stop) {
-        /* 0% CPU infinite block when IDLE; 250ms watchdog when RECORDING or WAIT_RENAME */
         int timeout = (sess.st == ST_IDLE) ? -1 : 250;
         int id = ALooper_pollOnce(timeout, NULL, NULL, NULL);
 
@@ -903,7 +1442,7 @@ int main(int argc, char **argv) {
                         dlog("[abort] abandoned 0B file timeout: %s\n", sess.active_name);
                         abort_session(&sess, &sc);
                     } else {
-                        sess.zero_close_ms = 0; /* File grew! Clear premature-close timer */
+                        sess.zero_close_ms = 0;
                     }
                 }
             } else if (sess.st == ST_WAIT_RENAME && tnow - sess.wait_rename_ms > 2500) {

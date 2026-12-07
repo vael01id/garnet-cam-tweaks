@@ -25,7 +25,7 @@ This module unlocks **dozens of hidden flagship camera, video, photo, audio, and
 - **Cinema `24fps` Cadence:** Adds native `24 fps` alongside `30` and `60` in the top FPS selector (also works in Open Gate).
 - **Mid-Recording Rear ↔ Front Camera Flip:** Switch between Rear and Front cameras while recording (`30fps` & `60fps`) with automatic FPS sync and seamless single-file stitching.
 - **4K, 1440p, 24fps & 60fps Hardware EIS + Locked Framerates:** Enables gyro stabilization across every video mode and removes low-light & mild thermal (`42°C`) FPS throttling while keeping real overheating protection intact.
-- **200Hz Gyroflow Stabilization Sidecar (`.gcsv`):** Automatically records a matching 200Hz hardware gyroscope log alongside every video for rock-solid post-stabilization in **Gyroflow** *(0% idle CPU, toggleable live without rebooting)*.
+- **Embedded 200Hz Gyroflow Stabilization (`CAMM`):** Automatically embeds a 200Hz hardware gyroscope + accelerometer (`CAMM`) track directly inside every recorded `.mp4` with zero re-encoding — just drop the `.mp4` straight into **Gyroflow** with no separate `.gcsv` file needed *(0% idle CPU, toggleable live; optional `.gcsv` sidecar via `persist.garnet.gyrolog.gcsv 1` + automatic fallback)*.
 
 ### Flagship Camera Modes
 - **Dual Video (1-Tap Shortcut):** Record simultaneously with Front & Rear cameras, accessible directly from the Video top menu alongside Open Gate.
@@ -70,7 +70,7 @@ This module unlocks **dozens of hidden flagship camera, video, photo, audio, and
 2. If you use **Klee Zoom Mod** (LSPosed / Vector), remove `com.android.camera` from its scope.
 3. Flash in Magisk / KernelSU / APatch and reboot.
 4. *(Optional)* Add the **Garnet Torch** tile via Control Center → Edit tiles to access smooth `10–250 mA` flashlight brightness control.
-5. *(Optional)* Toggle 200Hz Gyroflow `.gcsv` logging live without rebooting: `setprop persist.garnet.gyrolog 0` (or `1`).
+5. *(Optional)* Toggle 200Hz embedded Gyroflow logging live without rebooting: `setprop persist.garnet.gyrolog 0` (or `1`); also write `.gcsv` sidecars with `setprop persist.garnet.gyrolog.gcsv 1`.
 
 ## Uninstall
 Remove the module from your root manager and reboot.
