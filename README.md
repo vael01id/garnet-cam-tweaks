@@ -29,8 +29,8 @@ This module unlocks **dozens of hidden flagship camera, video, photo, audio, and
 
 ### Flagship Camera Modes
 - **Dual Video (1-Tap Shortcut):** Record simultaneously with Front & Rear cameras, accessible directly from the Video top menu alongside Open Gate.
-- **Motion Capture:** Unlocks hardware-assisted fast-action shutter tracking.
-- **Movie Effects (5 Modes):** Unlocks **Movie Frame (2.39:1)**, **Slow Shutter**, **Night Time-Lapse**, **Dolly Zoom**, and **Parallel World**.
+- **Motion Capture:** Enables hardware-assisted fast-action shutter tracking in Camera Settings.
+- **Movie Effects (4 Modes):** Unlocks **Slow Shutter**, **Night Time-Lapse**, **Dolly Zoom**, and **Parallel World**.
 
 ### Photo, Pro Mode & 3rd-Party Camera Apps
 - **All-Lens Pro RAW (`.dng`):** Unlocks 10-bit RAW capture on **Main, UltraWide, Front, and Macro** lenses, with safe auto-handling when switching between `64MP` and `RAW`.
