@@ -1,10 +1,10 @@
 {
-  "name": "Xiaomi_Garnet_UltraWide 0.6x (IMX355)_Open Gate 4:3_3280x2464",
-  "note": "Garnet Cam Tweaks factory HAL intrinsicCalibration (EIS OFF)",
+  "name": "Xiaomi_Garnet_Main 1x (OV64B40)_Open Gate 4:3_3280x2464",
+  "note": "Garnet Cam Tweaks HAL intrinsics (EIS OFF)",
   "calibrated_by": "Garnet Cam Tweaks",
   "camera_brand": "Xiaomi",
-  "camera_model": "Garnet (Poco X6 / RN13P 5G)",
-  "lens_model": "UltraWide 0.6x (IMX355)",
+  "camera_model": "Garnet",
+  "lens_model": "Main 1x (OV64B40)",
   "camera_setting": "Open Gate 4:3",
   "calib_dimension": {
     "w": 3280,
@@ -18,7 +18,7 @@
     "w": 3280,
     "h": 2464
   },
-  "frame_readout_time": 18.0,
+  "frame_readout_time": 15.0,
   "gyro_lpf": null,
   "input_horizontal_stretch": 1.0,
   "input_vertical_stretch": 1.0,
@@ -30,13 +30,13 @@
     "RMS_error": 0.0,
     "camera_matrix": [
       [
-        1473.21,
+        2379.64,
         0.0,
         1640.0
       ],
       [
         0.0,
-        1473.21,
+        2379.64,
         1232.0
       ],
       [
