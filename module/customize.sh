@@ -25,7 +25,7 @@ mkdir -p "$MODPATH/apk/empty_oat"
 
 LOG="$MODPATH/patch.log"
 : > "$LOG"
-echo "=== Garnet Cam Tweaks v3.0.0 install ($(date 2>/dev/null || true)) ===" >> "$LOG"
+echo "=== Garnet Cam Tweaks v3.1.0 install ($(date 2>/dev/null || true)) ===" >> "$LOG"
 echo "ROM: $(getprop ro.build.fingerprint)" >> "$LOG"
 
 file_stamp() {

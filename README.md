@@ -25,7 +25,8 @@ This module unlocks **dozens of hidden flagship camera, video, photo, audio, and
 - **Cinema `24fps` Cadence:** Adds native `24 fps` alongside `30` and `60` in the top FPS selector (also works in Open Gate).
 - **Mid-Recording Rear ↔ Front Camera Flip:** Switch between Rear and Front cameras while recording (`30fps` & `60fps`) with automatic FPS sync and seamless single-file stitching.
 - **4K, 1440p, 24fps & 60fps Hardware EIS + Locked Framerates:** Enables gyro stabilization across every video mode and removes low-light & mild thermal (`42°C`) FPS throttling while keeping real overheating protection intact.
-- **Embedded 200Hz Gyroflow Stabilization (`CAMM`):** Automatically embeds a 200Hz hardware gyroscope + accelerometer (`CAMM`) track directly inside every recorded `.mp4` with zero re-encoding — just drop the `.mp4` straight into **Gyroflow** with no separate `.gcsv` file needed *(0% idle CPU, toggleable live; optional `.gcsv` sidecar via `persist.garnet.gyrolog.gcsv 1` + automatic fallback)*.
+- **Embedded 200Hz Gyroflow Stabilization (`CAMM`) + Hardware Zero-Offset Sync:** Automatically embeds a 200Hz hardware gyroscope + accelerometer (`CAMM`) track directly inside every recorded `.mp4` with zero re-encoding and hardware `firstFrameTimestamp` alignment (`~0ms` offset inside Gyroflow's default `0.3s` sync window) — just drop the `.mp4` straight into **Gyroflow** with no separate `.gcsv` file needed. Includes 7 exact-resolution factory HAL lens profiles in [`gyroflow_profiles/`](gyroflow_profiles/) *(0% idle CPU, toggleable live; optional `.gcsv` sidecar via `persist.garnet.gyrolog.gcsv 1` + automatic fallback)*.
+- **Hardware OIS Off (Center-Lock) Toggle:** Dedicated **OIS Off** toggle in the Video & Pro Video top menu (`v`) right next to Open Gate (plus a 1-tap floating **`OIS OFF`** badge pill while active) that forces `LENS_OPTICAL_STABILIZATION_MODE = OFF` (AK7323 optical center-lock) for jello-free Gyroflow video stabilization while automatically keeping OIS enabled in Photo / Night / Pro Photo.
 
 ### Flagship Camera Modes
 - **Dual Video (1-Tap Shortcut):** Record simultaneously with Front & Rear cameras, accessible directly from the Video top menu alongside Open Gate.
@@ -33,6 +34,7 @@ This module unlocks **dozens of hidden flagship camera, video, photo, audio, and
 - **Movie Effects (4 Modes):** Unlocks **Slow Shutter**, **Night Time-Lapse**, **Dolly Zoom**, and **Parallel World**.
 
 ### Photo, Pro Mode & 3rd-Party Camera Apps
+- **Live Metered-Manual (`M.M.`) EV Meter (Sony-Style):** Real-time 1/3-EV (`-3.0` to `+3.0`, `<-3.0`, `>+3.0`) exposure metering pill in Full Manual **Pro Photo** and **Pro Video** driven by Qualcomm linear Bayer hardware stats with calibrated **Canon Log 1** offset compensation, 256-bin hardware highlight clipping indicator (`▲`), color-coded status (green at `0.0`, amber warn, red clip), and automatic hide in Auto modes.
 - **All-Lens Pro RAW (`.dng`):** Unlocks 10-bit RAW capture on **Main, UltraWide, Front, and Macro** lenses, with safe auto-handling when switching between `64MP` and `RAW`.
 - **UltraWide Long Exposure & High ISO:** Unlocks up to **16.1 seconds** shutter speed and **ISO 6400** on the `0.6x` UltraWide lens.
 - **3rd-Party Camera2 Unlock (GCam / Open Camera / ProShot):** Removes artificial exposure and ISO caps so third-party apps get full **32.1s / ISO 6400** on Main and **16.1s / ISO 6400** on UltraWide.
@@ -66,7 +68,7 @@ This module unlocks **dozens of hidden flagship camera, video, photo, audio, and
 - **Grade:** Pull Exposure down `~-1.4` to `-2.4` stops as needed *(neutral chroma is preserved into CST — add slight saturation only to taste)*.
 
 ## Installation
-1. Download `garnet-cam-tweaks-v3.0.0.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
+1. Download `garnet-cam-tweaks-v3.1.0.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
 2. If you use **Klee Zoom Mod** (LSPosed / Vector), remove `com.android.camera` from its scope.
 3. Flash in Magisk / KernelSU / APatch and reboot.
 4. *(Optional)* Add the **Garnet Torch** tile via Control Center → Edit tiles to access smooth `10–250 mA` flashlight brightness control.

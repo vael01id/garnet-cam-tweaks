@@ -1,6 +1,6 @@
 id=garnet_oos16_uw_fix
 name=Garnet Cam Tweaks
-version=v3.0.0
-versionCode=3000
+version=v3.1.0
+versionCode=3100
 author=Vael
-description=All-in-one camera overhaul for garnet (OOS16, HyperOS, AOSP): Native 1440p (24/30/60fps Main & 24/30fps UltraWide), 3.3K Open Gate 4:3, Front 1080p120 Slow-Mo, Canon Log 1 with live 65/85/100M bitrate pill & manual exposure parity, 320kbps Stereo & Unprocessed Log audio, Dual-LED Video Torch pill + smooth 10-250mA OOS16 Flashlight QS Tile, 16.1s/ISO 6400 UltraWide & 32s 3rd-party Camera2 unlock, All-Lens Pro RAW, 7cm Macro focus, Dual Video, Motion Capture, Movie Effects, 200Hz Gyroflow .gcsv logger, smooth zoom, mid-recording flip & natural IQ tuning.
+description=All-in-one camera overhaul for garnet (OOS16, HyperOS, AOSP): Native 1440p (24/30/60fps Main & 24/30fps UltraWide), 3.3K Open Gate 4:3, Front 1080p120 Slow-Mo, Canon Log 1 with live 65/85/100M bitrate pill & manual exposure parity, live Sony-style M.M. EV meter with highlight clip alert, Hardware OIS Off center-lock toggle, embedded 200Hz CAMM Gyroflow MP4 (zero-offset sync), 320kbps Stereo & Unprocessed Log audio, Dual-LED Video Torch pill + smooth 10-250mA OOS16 Flashlight QS Tile, 16.1s/ISO 6400 UltraWide & 32s 3rd-party Camera2 unlock, All-Lens Pro RAW, 7cm Macro focus, Dual Video, Motion Capture, Movie Effects, smooth zoom, mid-recording flip & natural IQ tuning.

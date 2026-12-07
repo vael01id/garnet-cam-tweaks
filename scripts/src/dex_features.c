@@ -415,11 +415,17 @@ int apply_raw_log_patches(uint8_t *dex, size_t dlen, int *out_zlog_hooked) {
             }
         }
     }
-    uint32_t sid_p0  = dex_find_str_id(dex, dlen, &dv, "applyZoomRatio(): AnyCrop cameraId = ");
-    uint32_t sid_p1  = dex_find_str_id(dex, dlen, &dv, "applyZoomRatio-R: cameraId: ");
-    uint32_t sid_p2  = dex_find_str_id(dex, dlen, &dv, "applyZoomRatio(): cameraId = ");
-    uint32_t sid_zm  = (sid_p0 != 0xFFFFFFFFu && sid_p1 != 0xFFFFFFFFu && sid_p2 != 0xFFFFFFFFu)
-                       ? dex_find_str_id(dex, dlen, &dv, "ZoomManager") : 0xFFFFFFFFu;
+    uint32_t sid_p0      = dex_find_str_id(dex, dlen, &dv, "applyZoomRatio(): AnyCrop cameraId = ");
+    uint32_t sid_p1      = dex_find_str_id(dex, dlen, &dv, "applyZoomRatio-R: cameraId: ");
+    uint32_t sid_p2      = dex_find_str_id(dex, dlen, &dv, "applyZoomRatio(): cameraId = ");
+    uint32_t sid_fps     = dex_find_str_id(dex, dlen, &dv, "camera hal output fps: ");
+    uint32_t sid_eis_ois = dex_find_str_id(dex, dlen, &dv, "EIS&OIS are both on");
+    uint32_t sid_ois     = (sid_eis_ois != 0xFFFFFFFFu)
+                           ? dex_find_str_id(dex, dlen, &dv, "OIS: ") : 0xFFFFFFFFu;
+    uint32_t sid_zm      = ((sid_p0 != 0xFFFFFFFFu && sid_p1 != 0xFFFFFFFFu && sid_p2 != 0xFFFFFFFFu) ||
+                            sid_fps != 0xFFFFFFFFu ||
+                            (sid_eis_ois != 0xFFFFFFFFu && sid_ois < 0x10000u))
+                           ? dex_find_str_id(dex, dlen, &dv, "ZoomManager") : 0xFFFFFFFFu;
     uint32_t sid_ap  = (sid_zm < 0x10000u) ? dex_find_str_id(dex, dlen, &dv, "apply") : 0xFFFFFFFFu;
     DexReflIds rf;
     int can_zlog = (sid_zm < 0x10000u && sid_ap < 0x10000u && dex_find_refl_ids(dex, dlen, &dv, &rf));
@@ -559,6 +565,69 @@ int apply_raw_log_patches(uint8_t *dex, size_t dlen, int *out_zlog_hooked) {
                     }
                     memcpy(code + b1s + b1off, tr, 52); memset(code + b1s + b1off + 52, 0, b1e - b1s - b1off - 52);
                     memcpy(code + b2s, tr, 52); memset(code + b2s + 52, 0, b2e - b2s - 52);
+                    edits++;
+                    if (out_zlog_hooked) *out_zlog_hooked = 1;
+                }
+            }
+        } else if (can_zlog && sid_fps != 0xFFFFFFFFu && m.regs >= 11 && m.regs <= 16 &&
+                   m.ins == 4 && m.outs >= 3 && clen >= 1000 &&
+                   dex_meth_shorty_eq(dex, dlen, &dv, m.midx, "VLLL")) {
+            /* Preview CaptureCallback.onCaptureCompleted tail: hook TotalCaptureResult -> ZoomManager.apply(res, null, null) */
+            size_t pos_fps = 0;
+            if (dex_code_has_str(code, clen, sid_fps, &pos_fps) &&
+                pos_fps >= 60 && pos_fps + 88 <= clen) {
+                size_t bs = pos_fps - 60, be = pos_fps + 86;
+                uint8_t v_res = (uint8_t)(m.regs - 1);
+                if (v_res < 16 && code[bs] == 0x63 && code[bs + 4] == 0x38 &&
+                    code[bs + 5] == code[bs + 1] && code[be] == 0x0e && code[be + 1] == 0x00 &&
+                    !dex_branch_inside(code, clen, bs, be) &&
+                    !dex_range_in_try(dex, dlen, m.coff, m.tries, clen, bs, be)) {
+                    const uint8_t tr[54] = {
+                        0x12, 0x03,
+                        0x1a, 0x00, (uint8_t)sid_zm, (uint8_t)(sid_zm >> 8),
+                        0x71, 0x10, (uint8_t)rf.mid_fn, (uint8_t)(rf.mid_fn >> 8), 0x00, 0x00,
+                        0x0c, 0x00,
+                        0x1a, 0x01, (uint8_t)sid_ap, (uint8_t)(sid_ap >> 8),
+                        0x1c, 0x02, (uint8_t)rf.tid_ob, (uint8_t)(rf.tid_ob >> 8),
+                        0x24, 0x30, (uint8_t)rf.tid_ca, (uint8_t)(rf.tid_ca >> 8), 0x22, 0x02,
+                        0x0c, 0x02,
+                        0x6e, 0x30, (uint8_t)rf.mid_gm, (uint8_t)(rf.mid_gm >> 8), 0x10, 0x02,
+                        0x0c, 0x00,
+                        0x24, 0x30, (uint8_t)rf.tid_oa, (uint8_t)(rf.tid_oa >> 8),
+                        (uint8_t)(0x30u | v_res), 0x03,
+                        0x0c, 0x01,
+                        0x6e, 0x30, (uint8_t)rf.mid_in, (uint8_t)(rf.mid_in >> 8), 0x30, 0x01
+                    };
+                    memcpy(code + bs, tr, 54);
+                    memset(code + bs + 54, 0, be - bs - 54);
+                    edits++;
+                    if (out_zlog_hooked) *out_zlog_hooked = 1;
+                }
+            }
+        } else if (can_zlog && sid_eis_ois != 0xFFFFFFFFu && sid_ois < 0x10000u &&
+                   m.tries == 0 && m.ins == 3 && m.outs >= 3 && m.regs >= 9 &&
+                   clen >= 160 && clen <= 220) {
+            /* CaptureRequestBuilder.applyVideoStabilization: gate OIS boolean via ZoomManager.apply("OIS: ") */
+            size_t p_ois = 0;
+            if (dex_code_has_str(code, clen, sid_eis_ois, 0) &&
+                dex_code_has_str(code, clen, sid_ois, &p_ois) &&
+                p_ois >= 122 && p_ois + 20 <= clen &&
+                code[14] == 0x38 && code[15] == 0x00 && code[18] == 0x38 &&
+                code[92] == 0x62 && code[93] == 0x03 &&
+                !dex_branch_inside(code, clen, 14, 92)) {
+                uint8_t v_ois = code[19];
+                if (v_ois >= 5 && v_ois < 16 &&
+                    code[p_ois - 10] == 0x39 && code[p_ois - 9] == 0x00 &&
+                    code[p_ois - 6] == 0x38 && code[p_ois - 5] == v_ois &&
+                    code[p_ois + 18] == 0x62 &&
+                    !dex_branch_inside(code, clen, p_ois - 10, p_ois + 18)) {
+                    memset(code + p_ois - 10, 0, 28);
+                    code[14] = 0x1a; code[15] = 0x01; wr16(code + 16, (uint16_t)sid_ois);
+                    write_zm_call1_3reg(code + 18, 1, 2, 3, 4, (uint16_t)sid_zm, (uint16_t)sid_ap, &rf);
+                    code[70] = 0x0c; code[71] = 0x01;
+                    code[72] = 0x38; code[73] = 0x01; code[74] = 0x03; code[75] = 0x00;
+                    code[76] = 0x12; code[77] = (uint8_t)(v_ois & 0x0Fu);
+                    memset(code + 78, 0, 14);
                     edits++;
                     if (out_zlog_hooked) *out_zlog_hooked = 1;
                 }

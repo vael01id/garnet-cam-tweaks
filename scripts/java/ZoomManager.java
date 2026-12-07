@@ -22,6 +22,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.params.TonemapCurve;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
@@ -121,16 +122,25 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
     private static final int ROLE_TORCH_IPC = 22;
     private static final int ROLE_EXPAND_POST = 23;
     private static final int ROLE_TOP_EXPAND_ITEM = 24;
+    private static final int ROLE_MM_SYNC = 25;
+    private static final int ROLE_OIS_RES = 26;
+    private static final int ROLE_OIS_CLICK = 27;
+    private static final int ROLE_OIS_PILL_CLICK = 28;
+    private static final int ROLE_OIS_PILL_SYNC = 29;
     private static final int OG_CONFIG_ITEM_ID = 777;
     private static final int MODE_DUAL_VIDEO_ITEM_ID = 780;
+    private static final int OIS_OFF_ITEM_ID = 781;
     private static final int TARGET_MODE_DUAL_VIDEO = 204;
     private static final String OG_PREFS_NAME = "garnet_cam_tweaks";
     private static final String OG_PREF_KEY = "open_gate_43";
     private static final String PREF_CLOG_TIER_KEY = "clog_bitrate_tier";
+    private static final String PREF_OIS_OFF_KEY = "ois_off_lock";
     private static final String PREF_VIDEO_TORCH_MA = "video_torch_ma";
     private static final String TAG_PILL_BAR = "garnet_pill_bar";
     private static final String TAG_CLOG_PILL = "garnet_clog_pill";
     private static final String TAG_TORCH_PILL = "garnet_torch_pill";
+    private static final String TAG_MM_PILL = "garnet_mm_pill";
+    private static final String TAG_OIS_PILL = "garnet_ois_pill";
     private static final int TORCH_DAEMON_PORT = 27419;
     private static final int TORCH_LOW_MA = 70;
     private static final int TORCH_MED_MA = 130;
@@ -192,9 +202,13 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
     private static Method cachedRunningGetStr = null;
     private static Boolean lastLoggedVideoLog = null;
 
-    // Open Gate 4:3, Native 2.7K selector, & C-Log Bitrate Pill state
+    // Open Gate 4:3, Native 2.7K selector, OIS Lock, & C-Log Bitrate Pill state
     private static boolean openGateLoaded = false;
     private static boolean openGateEnabled = false;
+    private static boolean oisOffEnabled = false;
+    private static boolean sOisPillShown = false;
+    private static int sLastLoggedOisResult = -1;
+    private static Runnable sPendingOisSync = null;
     private static String lastQualityWhenOgOn = null;
     private static int clogBitrateTier = 1; // 0=65M/35M, 1=85M/45M (default), 2=100M/55M (HEVC)
     private static boolean sLastVideoHevc = true;
@@ -242,6 +256,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
 
     private static int cachedOgIconRes = 0;
     private static int cachedDualIconRes = 0;
+    private static int cachedOisIconRes = 0;
     private static Method cachedGlobalEditor = null;
     private static Method cachedGlobalPutInt = null;
     private static boolean cachedGlobalPutIntFirst = true;
@@ -355,6 +370,12 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             case ROLE_TOP_EXPAND_ITEM:
                 polishTopBarExpandChild((View) arg0);
                 break;
+            case ROLE_MM_SYNC:
+                runMmPillSync((String) arg0, argInt);
+                break;
+            case ROLE_OIS_PILL_SYNC:
+                runOisPillSync((Activity) arg0);
+                break;
         }
     }
 
@@ -364,6 +385,8 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             handleClogPillClick(v);
         } else if (role == ROLE_TORCH_CLICK) {
             handleTorchPillClick(v);
+        } else if (role == ROLE_OIS_PILL_CLICK) {
+            handleOisToggleClick(v, false);
         }
     }
 
@@ -400,15 +423,27 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                     false,
                     cachedDualIconRes);
         }
+        if (role == ROLE_OIS_RES) {
+            return buildExtraToggleResource(
+                    "OIS Off",
+                    oisOffEnabled ? "OIS Off, Active" : "OIS Off, Inactive",
+                    oisOffEnabled,
+                    cachedOisIconRes);
+        }
         if (args != null && args.length >= 1 && args[0] instanceof View) {
             if (role == ROLE_OG_CLICK) handleVideoToggleClick((View) args[0], OG_CONFIG_ITEM_ID);
             else if (role == ROLE_DUAL_CLICK) handleDualVideoClick((View) args[0]);
+            else if (role == ROLE_OIS_CLICK) handleOisToggleClick((View) args[0], true);
         }
         return null;
     }
 
     public static Object apply(Object obj) {
         if (obj == null) return null;
+        if ("OIS: ".equals(obj)) {
+            ensureOpenGatePref(null);
+            return isOisOffEffective(getCurrentMode()) ? Boolean.TRUE : null;
+        }
         if (obj instanceof CaptureRequest.Builder) {
             return applyVideoLog((CaptureRequest.Builder) obj);
         }
@@ -505,6 +540,9 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         }
         if (modeObj instanceof CaptureRequest.Builder) {
             return applyVideoLog((CaptureRequest.Builder) modeObj);
+        }
+        if (zm instanceof CaptureResult) {
+            return onPreviewCaptureResult((CaptureResult) zm);
         }
         if (inCallback || zm == null || ratioObj == null || modeObj == null) {
             return null;
@@ -844,6 +882,14 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                         Range.create(Integer.valueOf(ogFps), Integer.valueOf(ogFps)));
             }
+            boolean oisOffNow = isOisOffEffective(curMode);
+            if (oisOffNow) {
+                builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        Integer.valueOf(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF));
+            }
+            if (sOisPillShown != oisOffNow) {
+                syncOisPillAsync(null);
+            }
             boolean active = isProVideoLogEnabled();
             boolean changed = (lastLoggedVideoLog == null || lastLoggedVideoLog.booleanValue() != active);
             if (changed) {
@@ -877,6 +923,9 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             }
             if (changed || sClogPillShown != active) {
                 syncClogPillAsync(null);
+            }
+            if ((curMode != 167 && curMode != 180) || !isFullManualByPrefs(curMode)) {
+                if (sMmPillShown) hideMmPillAsync();
             }
             onCameraBuilderTorchCheck(builder);
         } catch (Throwable t) {
@@ -1090,6 +1139,14 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         return openGateEnabled && isOpenGateSupportedNow(mode);
     }
 
+    private static boolean isOisOffSupportedNow(int mode) {
+        return (mode == 162 || mode == 180) && !"1".equals(getGlobalCamId());
+    }
+
+    private static boolean isOisOffEffective(int mode) {
+        return oisOffEnabled && isOisOffSupportedNow(mode);
+    }
+
     private static void syncOpenGateProp() {
         try {
             if (isOpenGateEffective(getCurrentMode())) {
@@ -1263,11 +1320,13 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                 try {
                     SharedPreferences sp = ctx.getSharedPreferences(OG_PREFS_NAME, Context.MODE_PRIVATE);
                     openGateEnabled = sp.getBoolean(OG_PREF_KEY, false);
+                    oisOffEnabled = sp.getBoolean(PREF_OIS_OFF_KEY, false);
                     int tier = sp.getInt(PREF_CLOG_TIER_KEY, 1);
                     clogBitrateTier = (tier < 0 || tier > 2) ? 1 : tier;
                     openGateLoaded = true;
                     syncOpenGateProp();
                     Log.i(TAG, "VPU prefs loaded: og=" + openGateEnabled
+                            + " oisOff=" + oisOffEnabled
                             + " clogTier=" + clogBitrateTier);
                 } catch (Throwable ignored) {
                 }
@@ -1282,6 +1341,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             app.getSharedPreferences(OG_PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
                     .putBoolean(OG_PREF_KEY, openGateEnabled)
+                    .putBoolean(PREF_OIS_OFF_KEY, oisOffEnabled)
                     .putInt(PREF_CLOG_TIER_KEY, clogBitrateTier)
                     .apply();
         } catch (Throwable ignored) {
@@ -2187,6 +2247,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                 if (isCameraViewfinderActivity(act)) {
                     sClogActivity = new WeakReference<Activity>(act);
                     syncClogPillAsync(act);
+                    syncOisPillAsync(act);
                     if (sVideoTorchActive) {
                         updateTorchPillVisibility(act, true);
                     }
@@ -2196,6 +2257,8 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                         sClogPillShown = false;
                         updateClogPillVisibility(prev, false);
                         hideTorchPillAndDisarm(prev);
+                        hideMmPillImmediate(prev);
+                        hideOisPillImmediate(prev);
                     }
                 }
             } else if ("onActivityPaused".equals(methodName)
@@ -2205,6 +2268,8 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                     sClogPillShown = false;
                     updateClogPillVisibility(act, false);
                     hideTorchPillAndDisarm(act);
+                    hideMmPillImmediate(act);
+                    hideOisPillImmediate(act);
                 }
             }
         }
@@ -2371,17 +2436,24 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         pill.setBackground(new RippleDrawable(ColorStateList.valueOf(0x44FFFFFF), bg, null));
     }
 
-    private static void syncTorchPillGap(LinearLayout bar, float d, boolean clogVisible) {
-        View torchPill = bar.findViewWithTag(TAG_TORCH_PILL);
-        if (torchPill == null) return;
-        ViewGroup.LayoutParams rawLp = torchPill.getLayoutParams();
-        if (rawLp instanceof LinearLayout.LayoutParams) {
-            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) rawLp;
-            int wantTop = clogVisible ? Math.round(8f * d) : 0;
-            if (lp.topMargin != wantTop) {
-                lp.topMargin = wantTop;
-                torchPill.setLayoutParams(lp);
+    private static void syncPillBarGaps(LinearLayout bar, float d) {
+        if (bar == null) return;
+        int gap = Math.round(8f * d);
+        boolean seenVisible = false;
+        int count = bar.getChildCount();
+        for (int i = 0; i < count; i++) {
+            View ch = bar.getChildAt(i);
+            if (ch == null || ch.getVisibility() != View.VISIBLE) continue;
+            ViewGroup.LayoutParams rawLp = ch.getLayoutParams();
+            if (rawLp instanceof LinearLayout.LayoutParams) {
+                LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) rawLp;
+                int wantTop = seenVisible ? gap : 0;
+                if (lp.topMargin != wantTop) {
+                    lp.topMargin = wantTop;
+                    ch.setLayoutParams(lp);
+                }
             }
+            seenVisible = true;
         }
     }
 
@@ -2393,14 +2465,14 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         View existing = bar.findViewWithTag(TAG_CLOG_PILL);
         if (!visible) {
             if (existing != null) existing.setVisibility(View.GONE);
-            syncTorchPillGap(bar, d, false);
+            syncPillBarGaps(bar, d);
             return;
         }
         TextView pill = ensureClogPill(act);
         if (pill == null) return;
         styleClogPill(pill, d);
         pill.setVisibility(View.VISIBLE);
-        syncTorchPillGap(bar, d, true);
+        syncPillBarGaps(bar, d);
         bar.bringToFront();
     }
 
@@ -2664,18 +2736,17 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         LinearLayout bar = ensurePillBar(act);
         if (bar == null) return;
         View existing = bar.findViewWithTag(TAG_TORCH_PILL);
+        float d = act.getResources().getDisplayMetrics().density;
         if (!visible) {
             if (existing != null) existing.setVisibility(View.GONE);
+            syncPillBarGaps(bar, d);
             return;
         }
         TextView pill = ensureTorchPill(act);
         if (pill == null) return;
-        float d = act.getResources().getDisplayMetrics().density;
         styleTorchPill(pill, d);
-        View clogPill = bar.findViewWithTag(TAG_CLOG_PILL);
-        boolean clogVis = (clogPill != null && clogPill.getVisibility() == View.VISIBLE);
-        syncTorchPillGap(bar, d, clogVis);
         pill.setVisibility(View.VISIBLE);
+        syncPillBarGaps(bar, d);
         bar.bringToFront();
     }
 
@@ -2814,7 +2885,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             for (Object it : list) {
                 try {
                     int val = f.getInt(it);
-                    if (val == OG_CONFIG_ITEM_ID || val == MODE_DUAL_VIDEO_ITEM_ID) return; // already injected
+                    if (val == OG_CONFIG_ITEM_ID || val == MODE_DUAL_VIDEO_ITEM_ID || val == OIS_OFF_ITEM_ID) return; // already injected
                     if (val == 251 || val == 225 || val == 194 || val == 214 || val == 206
                             || val == 217 || val == 218 || val == 260 || val == 175 || val == 193) {
                         hits++;
@@ -2933,28 +3004,61 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             }
         }
 
-        // Construct & inject [0] Open Gate (777, Rear Wide/UW only; hidden on Front/Macro/SuperEIS)
-        // and (on Video 162) Dual Video (780)
+        // Resolve OIS Off icon once (40dp monochrome stabilization-off vector on OOS16 / HOS4 / UNIV)
+        if (cachedOisIconRes == 0) {
+            Resources r = ctx.getResources();
+            String pkg = ctx.getPackageName();
+            String[] oisNames = {
+                    "ic_config_super_eis_off_mm",
+                    "ic_config_super_eis_off_top_mm",
+                    "ic_config_super_eis_off"
+            };
+            for (String n : oisNames) {
+                int id = r.getIdentifier(n, "drawable", pkg);
+                if (id != 0) {
+                    cachedOisIconRes = id;
+                    Log.i(TAG, "OIS Off icon resolved: " + n + " = 0x" + Integer.toHexString(id));
+                    break;
+                }
+            }
+            if (cachedOisIconRes == 0 && cachedResIconFld != null) {
+                try {
+                    cachedOisIconRes = cachedResIconFld.getInt(sampleResObj);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        // Construct & inject Open Gate (777), OIS Off (781, Rear Video/Pro Video), & Dual Video (780, Video 162)
         syncOpenGateProp();
         boolean ogSupported = isOpenGateSupportedNow(mode);
-        Object ogItem = null;
+        boolean oisSupported = isOisOffSupportedNow(mode);
+        int insIdx = 0;
         if (ogSupported) {
-            ogItem = buildExtraToggleItem(itemCls, sampleItem, cfgFld, gravFld, extraResFld, clickFld,
+            Object ogItem = buildExtraToggleItem(itemCls, sampleItem, cfgFld, gravFld, extraResFld, clickFld,
                     OG_CONFIG_ITEM_ID, ROLE_OG_RES, ROLE_OG_CLICK);
             if (ogItem != null) {
-                list.add(0, ogItem);
+                list.add(insIdx++, ogItem);
+            }
+        }
+        if (oisSupported) {
+            Object oisItem = buildExtraToggleItem(itemCls, sampleItem, cfgFld, gravFld, extraResFld, clickFld,
+                    OIS_OFF_ITEM_ID, ROLE_OIS_RES, ROLE_OIS_CLICK);
+            if (oisItem != null) {
+                list.add(insIdx++, oisItem);
             }
         }
         if (mode == 162) {
             Object dualItem = buildExtraToggleItem(itemCls, sampleItem, cfgFld, gravFld, extraResFld, clickFld,
                     MODE_DUAL_VIDEO_ITEM_ID, ROLE_DUAL_RES, ROLE_DUAL_CLICK);
             if (dualItem != null) {
-                list.add((ogItem != null) ? 1 : 0, dualItem);
+                list.add(insIdx++, dualItem);
             }
         }
-        if (ogItem != null || mode == 162) {
+        if (insIdx > 0) {
             Log.i(TAG, "Video extra buttons injected (mode=" + mode
                     + " ogSup=" + ogSupported + " og=" + openGateEnabled
+                    + " oisSup=" + oisSupported + " oisOff=" + oisOffEnabled
                     + " dualShortcut=" + (mode == 162) + ")");
         }
     }
@@ -3211,6 +3315,132 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             Log.i(TAG, "VideoToggle triggered reload via " + act.getClass().getSimpleName() + "." + onModeSelected.getName());
         } catch (Throwable t) {
             Log.e(TAG, "handleVideoToggleClick error", t);
+        }
+    }
+
+    private static void handleOisToggleClick(View v, boolean fromExtraMenu) {
+        try {
+            if (v == null) return;
+            Context ctx = v.getContext();
+            Activity act = unwrapActivity(ctx);
+            if (act != null && isActivityVideoRecording(act)) {
+                showToast(ctx, "Stop recording to toggle OIS", Toast.LENGTH_SHORT);
+                return;
+            }
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            ensureOpenGatePref(ctx);
+            int mode = getCurrentMode();
+            if (mode != 162 && mode != 180) mode = 162;
+
+            oisOffEnabled = !oisOffEnabled;
+            openGateLoaded = true;
+            persistOpenGatePref(ctx);
+            Log.i(TAG, "OIS Lock toggled -> oisOff=" + oisOffEnabled + " (mode=" + mode + ")");
+            syncOisPillAsync(act);
+
+            if (act == null) act = resolveClogActivity(ctx);
+            if (act == null) return;
+            ClassLoader cl = act.getClass().getClassLoader();
+            Class<?> scCls = Class.forName(
+                    "com.android.camera.module.loader.base.StartControl", false, cl);
+            Method onModeSelected = findOnModeSelectedMethod(act.getClass(), scCls);
+            if (onModeSelected == null) return;
+            Object sc = scCls.getMethod("create", int.class).invoke(null, Integer.valueOf(mode));
+            sc = scCls.getMethod("setViewConfigType", int.class).invoke(sc,
+                    Integer.valueOf(fromExtraMenu ? 2 : 1));
+            sc = scCls.getMethod("setResetType", int.class).invoke(sc,
+                    Integer.valueOf(fromExtraMenu ? 64 : 8));
+            sc = scCls.getMethod("setNeedBlurAnimation", boolean.class).invoke(sc, Boolean.FALSE);
+            onModeSelected.invoke(act, sc);
+            Log.i(TAG, "OIS Lock triggered reload (oisOff=" + oisOffEnabled + " menu=" + fromExtraMenu + ")");
+        } catch (Throwable t) {
+            Log.e(TAG, "handleOisToggleClick error", t);
+        }
+    }
+
+    private static void syncOisPillAsync(Activity hintAct) {
+        ensureClogLifecycleRegistered(hintAct);
+        Runnable prev = sPendingOisSync;
+        if (prev != null) MAIN_HANDLER.removeCallbacks(prev);
+        Runnable task = new ZoomManager(ROLE_OIS_PILL_SYNC, hintAct, null, null, 0);
+        sPendingOisSync = task;
+        MAIN_HANDLER.post(task);
+    }
+
+    private static void hideOisPillImmediate(Activity act) {
+        sOisPillShown = false;
+        if (!isCameraViewfinderActivity(act)) return;
+        LinearLayout bar = ensurePillBar(act);
+        if (bar == null) return;
+        View existing = bar.findViewWithTag(TAG_OIS_PILL);
+        if (existing != null) existing.setVisibility(View.GONE);
+        syncPillBarGaps(bar, act.getResources().getDisplayMetrics().density);
+    }
+
+    private static TextView ensureOisPill(Activity act) {
+        LinearLayout bar = ensurePillBar(act);
+        if (bar == null) return null;
+        View existing = bar.findViewWithTag(TAG_OIS_PILL);
+        if (existing instanceof TextView) return (TextView) existing;
+
+        float d = act.getResources().getDisplayMetrics().density;
+        TextView pill = new TextView(act);
+        pill.setTag(TAG_OIS_PILL);
+        pill.setGravity(Gravity.CENTER);
+        pill.setSingleLine(true);
+        pill.setText("OIS OFF");
+        pill.setTextColor(0xFFFFD54F);
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        pill.setTypeface(Typeface.DEFAULT_BOLD);
+        int hPad = Math.round(13f * d);
+        pill.setPadding(hPad, 0, hPad, 0);
+        pill.setMinWidth(Math.round(84f * d));
+        pill.setClickable(true);
+        pill.setFocusable(true);
+        pill.setFocusableInTouchMode(false);
+        pill.setContentDescription("OIS locked off. Tap to re-enable OIS.");
+        pill.setOnClickListener(new ZoomManager(ROLE_OIS_PILL_CLICK));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0x99141414);
+        bg.setCornerRadius(17f * d);
+        bg.setStroke(Math.max(1, Math.round(1f * d)), 0xAAFFB300);
+        pill.setBackground(new RippleDrawable(ColorStateList.valueOf(0x44FFFFFF), bg, null));
+        pill.setVisibility(View.GONE);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                Math.round(34f * d));
+        bar.addView(pill, lp);
+        return pill;
+    }
+
+    private static void runOisPillSync(Activity hintAct) {
+        sPendingOisSync = null;
+        try {
+            ensureOpenGatePref(hintAct);
+            boolean show = isOisOffEffective(getCurrentMode());
+            sOisPillShown = show;
+            Activity act = resolveClogActivity(hintAct);
+            if (!isCameraViewfinderActivity(act)) return;
+            LinearLayout bar = ensurePillBar(act);
+            if (bar == null) return;
+            float d = act.getResources().getDisplayMetrics().density;
+            if (!show) {
+                View existing = bar.findViewWithTag(TAG_OIS_PILL);
+                if (existing != null && existing.getVisibility() != View.GONE) {
+                    existing.setVisibility(View.GONE);
+                    syncPillBarGaps(bar, d);
+                }
+                return;
+            }
+            TextView pill = ensureOisPill(act);
+            if (pill == null) return;
+            if (pill.getVisibility() != View.VISIBLE) {
+                pill.setVisibility(View.VISIBLE);
+                syncPillBarGaps(bar, d);
+                bar.bringToFront();
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -4786,6 +5016,324 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                 EGL14.eglTerminate(dpy);
             }
             if (encInput != null) try { encInput.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    // ---- Live Metered-Manual (M.M.) EV Meter (Pro Photo 167 & Pro Video 180 Full Manual) ----
+    private static volatile boolean sMmKeysResolved = false;
+    private static CaptureResult.Key<?> sKeyFrameLuma = null;
+    private static CaptureResult.Key<?> sKeyFrameLumaTarget = null;
+    private static CaptureResult.Key<?> sKeyHistStats = null;
+    private static CaptureResult.Key<?> sKeyXiaomiHist = null;
+    private static volatile boolean sMmPillShown = false;
+    private static boolean sMmHasEma = false;
+    private static double sMmEmaEv = 0.0;
+    private static long sMmLastUiMs = 0L;
+    private static String sMmLastLabel = null;
+    private static int sMmLastStyle = -1;
+
+    private static boolean isManualPrefVal(String v) {
+        return v != null && v.length() > 0 && !"0".equals(v) && !"auto".equalsIgnoreCase(v);
+    }
+
+    private static boolean isFullManualByPrefs(int mode) {
+        if (mode == 180) {
+            return isManualPrefVal(getConfigString("pref_qc_camera_pro_video_exposuretime_key", "0"))
+                    && isManualPrefVal(getConfigString("pref_qc_pro_video_camera_iso_key", "0"));
+        }
+        if (mode == 167) {
+            return isManualPrefVal(getConfigString("pref_qc_camera_exposuretime_key", "0"))
+                    && isManualPrefVal(getConfigString("pref_qc_camera_iso_key", "0"));
+        }
+        return false;
+    }
+
+    private static int sMmKeyScanCount = 0;
+    private static long sMmLastKeyScanMs = 0L;
+
+    private static void resolveMmKeysOnce(CaptureResult res) {
+        if (sMmKeysResolved) return;
+        long now = SystemClock.uptimeMillis();
+        if (sMmKeyScanCount > 0 && (now - sMmLastKeyScanMs) < 500L) return;
+        sMmLastKeyScanMs = now;
+        sMmKeyScanCount++;
+        java.util.List<CaptureResult.Key<?>> keys = res.getKeys();
+        if (keys == null || keys.isEmpty()) return;
+        for (int i = 0; i < keys.size(); i++) {
+            CaptureResult.Key<?> k = keys.get(i);
+            String n = k.getName();
+            if ("com.qti.chi.statsaec.frameLuma".equals(n)) sKeyFrameLuma = k;
+            else if ("com.qti.chi.statsaec.frameLumaTarget".equals(n)) sKeyFrameLumaTarget = k;
+            else if ("org.codeaurora.qcamera3.histogram.stats".equals(n)) sKeyHistStats = k;
+            else if ("xiaomi.histogram.stats".equals(n)) sKeyXiaomiHist = k;
+        }
+        if ((sKeyFrameLuma != null && sKeyFrameLumaTarget != null && sKeyHistStats != null)
+                || sMmKeyScanCount >= 16) {
+            sMmKeysResolved = true;
+        }
+    }
+
+    private static Object onPreviewCaptureResult(CaptureResult res) {
+        try {
+            int mode = getCurrentMode();
+            Integer oisRes = res.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE);
+            if (oisRes != null && oisRes.intValue() != sLastLoggedOisResult) {
+                sLastLoggedOisResult = oisRes.intValue();
+                Log.i(TAG, "HAL OIS mode=" + sLastLoggedOisResult
+                        + " (oisOff=" + oisOffEnabled + " mode=" + mode + ")");
+            }
+            if (mode != 167 && mode != 180) {
+                if (sMmPillShown) hideMmPillAsync();
+                return null;
+            }
+            Integer aeMode = res.get(CaptureResult.CONTROL_AE_MODE);
+            boolean fullManual = (aeMode != null && aeMode.intValue() == CaptureRequest.CONTROL_AE_MODE_OFF)
+                    || isFullManualByPrefs(mode);
+            if (!fullManual) {
+                if (sMmPillShown) hideMmPillAsync();
+                return null;
+            }
+
+            resolveMmKeysOnce(res);
+
+            // 1. Primary EV source: Qualcomm linear Bayer hardware stats
+            //    - Auto EV 0.0 in SDR converges near 0.82 * frameLumaTarget (~37 vs 45 with ADRC).
+            //    - Canon Log 1 (k=5.46, +2.45-stop OETF lift) puts highlight-safe midtones near 0.50 * target (~22.5).
+            boolean isLog = isProVideoLogEnabled();
+            double rawEv = Double.NaN;
+            float dbgFl = -1f, dbgTgt = -1f;
+            if (sKeyFrameLuma != null) {
+                Object flObj = res.get(sKeyFrameLuma);
+                if (flObj instanceof float[] && ((float[]) flObj).length > 0) {
+                    float fl = ((float[]) flObj)[0];
+                    if (fl > 0.0f) {
+                        float baseTgt = 45.0f;
+                        if (sKeyFrameLumaTarget != null) {
+                            Object ftObj = res.get(sKeyFrameLumaTarget);
+                            if (ftObj instanceof float[] && ((float[]) ftObj).length > 0 && ((float[]) ftObj)[0] > 1.0f) {
+                                baseTgt = ((float[]) ftObj)[0];
+                            }
+                        }
+                        float effTgt = baseTgt * (isLog ? 0.50f : 0.82f);
+                        dbgFl = fl;
+                        dbgTgt = effTgt;
+                        double ratio = Math.max((double) fl, 0.05) / (double) effTgt;
+                        rawEv = Math.log(ratio) / 0.6931471805599453;
+                    }
+                }
+            }
+
+            // 2. Hardware 256-bin histogram: highlight clip detector + gamma-aware fallback EV
+            //    Qualcomm int[768] stores luma/primary channel at hist[b * stride] (matching HistogramSimpleASD).
+            //    Video/C-Log highlight rolloff & BT.709 limited-range ceiling pile clipped pixels in bins 235..255.
+            boolean clip = false;
+            double dbgClipHi = 0.0, dbgClipCeil = 0.0;
+            int[] hist = null;
+            if (sKeyHistStats != null) {
+                Object ho = res.get(sKeyHistStats);
+                if (ho instanceof int[]) hist = (int[]) ho;
+            }
+            if ((hist == null || hist.length < 256) && sKeyXiaomiHist != null) {
+                Object ho = res.get(sKeyXiaomiHist);
+                if (ho instanceof int[]) hist = (int[]) ho;
+            }
+            if (hist != null && hist.length >= 256) {
+                int stride = hist.length / 256;
+                long total = 0L;
+                long hiSum = 0L;
+                long ceilSum = 0L;
+                boolean needFallbackEv = Double.isNaN(rawEv);
+                double linSum = 0.0;
+                for (int b = 0; b < 256; b++) {
+                    int v = hist[b * stride];
+                    if (v <= 0) continue;
+                    total += v;
+                    if (b >= 235) hiSum += v;
+                    if (b >= 248) ceilSum += v;
+                    if (needFallbackEv) {
+                        double y = (b + 0.5) / 256.0;
+                        double x;
+                        if (isLog) {
+                            x = (y <= 0.0730597) ? 0.0
+                                    : (Math.pow(10.0, (y - 0.0730597) / 0.529136) - 1.0) / (10.1596 * 5.45962524);
+                        } else {
+                            x = (y <= 0.04045) ? (y / 12.92) : Math.pow((y + 0.055) / 1.055, 2.4);
+                        }
+                        linSum += x * (double) v;
+                    }
+                }
+                if (total > 0L) {
+                    dbgClipHi = (double) hiSum / (double) total;
+                    dbgClipCeil = (double) ceilSum / (double) total;
+                    clip = (dbgClipCeil >= 0.008) || (dbgClipHi >= 0.035);
+                    if (needFallbackEv) {
+                        double meanLin = Math.max(linSum / (double) total, 0.001);
+                        double refLin = isLog ? 0.09 : 0.18;
+                        rawEv = Math.log(meanLin / refLin) / 0.6931471805599453;
+                    }
+                }
+            }
+            if (Double.isNaN(rawEv)) return null;
+            if (rawEv >= 2.5) clip = true;
+
+            // 3. Light EMA smoothing (~130ms @ 30fps)
+            if (!sMmHasEma) {
+                sMmEmaEv = rawEv;
+                sMmHasEma = true;
+            } else {
+                sMmEmaEv += 0.25 * (rawEv - sMmEmaEv);
+            }
+
+            long now = SystemClock.uptimeMillis();
+            if (sMmPillShown && (now - sMmLastUiMs) < 65L) return null;
+            sMmLastUiMs = now;
+
+            // Snap to standard 1/3-EV camera stops (-3.0 .. +3.0)
+            double ev = sMmEmaEv;
+            boolean over = (ev > 3.15);
+            boolean under = (ev < -3.15);
+            double clamped = Math.max(-3.0, Math.min(3.0, ev));
+            int thirds = (int) Math.round(clamped * 3.0);
+            String label = formatMmLabel(thirds, over, under, clip);
+
+            // Style code: 0 = dead-on 0.0 (green tint), 1 = normal white, 2 = amber warn, 3 = red clip alert
+            int style;
+            if (clip && thirds >= 2) style = 3;
+            else if (clip || Math.abs(thirds) >= 6) style = 2;
+            else if (thirds == 0) style = 0;
+            else style = 1;
+
+            if (sMmPillShown && style == sMmLastStyle && label.equals(sMmLastLabel)) {
+                return null;
+            }
+            Log.d(TAG, "MM mode=" + mode + " log=" + isLog + " fl=" + dbgFl + "/" + dbgTgt
+                    + " ev=" + String.format(java.util.Locale.US, "%.2f", ev)
+                    + " hi=" + String.format(java.util.Locale.US, "%.3f", dbgClipHi)
+                    + " ceil=" + String.format(java.util.Locale.US, "%.3f", dbgClipCeil)
+                    + " -> " + label);
+            sMmLastLabel = label;
+            sMmLastStyle = style;
+            sMmPillShown = true;
+            MAIN_HANDLER.post(new ZoomManager(ROLE_MM_SYNC, label, null, null, style));
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static String formatMmLabel(int thirds, boolean over, boolean under, boolean clip) {
+        String val;
+        if (over) {
+            val = ">+3.0";
+        } else if (under) {
+            val = "<-3.0";
+        } else if (thirds == 0) {
+            val = " 0.0";
+        } else {
+            int abs = Math.abs(thirds);
+            int whole = abs / 3;
+            int rem = abs % 3;
+            int dec = (rem == 0) ? 0 : (rem == 1 ? 3 : 7);
+            val = (thirds > 0 ? "+" : "-") + whole + "." + dec;
+        }
+        return clip ? ("MM " + val + " \u25B2") : ("MM " + val);
+    }
+
+    private static void hideMmPillAsync() {
+        sMmPillShown = false;
+        sMmHasEma = false;
+        sMmLastLabel = null;
+        sMmLastStyle = -1;
+        MAIN_HANDLER.post(new ZoomManager(ROLE_MM_SYNC, null, null, null, -1));
+    }
+
+    private static void hideMmPillImmediate(Activity act) {
+        sMmPillShown = false;
+        sMmHasEma = false;
+        sMmLastLabel = null;
+        sMmLastStyle = -1;
+        if (!isCameraViewfinderActivity(act)) return;
+        LinearLayout bar = ensurePillBar(act);
+        if (bar == null) return;
+        View existing = bar.findViewWithTag(TAG_MM_PILL);
+        if (existing != null) existing.setVisibility(View.GONE);
+        syncPillBarGaps(bar, act.getResources().getDisplayMetrics().density);
+    }
+
+    private static TextView ensureMmPill(Activity act) {
+        LinearLayout bar = ensurePillBar(act);
+        if (bar == null) return null;
+        View existing = bar.findViewWithTag(TAG_MM_PILL);
+        if (existing instanceof TextView) return (TextView) existing;
+
+        float d = act.getResources().getDisplayMetrics().density;
+        TextView pill = new TextView(act);
+        pill.setTag(TAG_MM_PILL);
+        pill.setGravity(Gravity.CENTER);
+        pill.setSingleLine(true);
+        pill.setTextColor(Color.WHITE);
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        pill.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        int hPad = Math.round(13f * d);
+        pill.setPadding(hPad, 0, hPad, 0);
+        pill.setMinWidth(Math.round(86f * d));
+        pill.setClickable(false);
+        pill.setFocusable(false);
+        pill.setVisibility(View.GONE);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                Math.round(34f * d));
+        bar.addView(pill, lp);
+        return pill;
+    }
+
+    private static void runMmPillSync(String label, int style) {
+        try {
+            Activity act = resolveClogActivity(null);
+            if (!isCameraViewfinderActivity(act)) return;
+            LinearLayout bar = ensurePillBar(act);
+            if (bar == null) return;
+            float d = act.getResources().getDisplayMetrics().density;
+            if (label == null || style < 0 || !sMmPillShown) {
+                View existing = bar.findViewWithTag(TAG_MM_PILL);
+                if (existing != null && existing.getVisibility() != View.GONE) {
+                    existing.setVisibility(View.GONE);
+                    syncPillBarGaps(bar, d);
+                }
+                return;
+            }
+            TextView pill = ensureMmPill(act);
+            if (pill == null) return;
+            int textColor;
+            int strokeColor;
+            if (style == 3) {
+                textColor = 0xFFFF6B6B;
+                strokeColor = 0xCCFF5252;
+            } else if (style == 2) {
+                textColor = 0xFFFFD54F;
+                strokeColor = 0xAAFFB300;
+            } else if (style == 0) {
+                textColor = 0xFFFFFFFF;
+                strokeColor = 0x8866BB6A;
+            } else {
+                textColor = 0xFFFFFFFF;
+                strokeColor = 0x44FFFFFF;
+            }
+            pill.setText(label);
+            pill.setTextColor(textColor);
+            pill.setContentDescription("Metered manual exposure " + label);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(0x99141414);
+            bg.setCornerRadius(17f * d);
+            bg.setStroke(Math.max(1, Math.round(1f * d)), strokeColor);
+            pill.setBackground(bg);
+            boolean wasHidden = (pill.getVisibility() != View.VISIBLE);
+            if (wasHidden) {
+                pill.setVisibility(View.VISIBLE);
+                syncPillBarGaps(bar, d);
+                bar.bringToFront();
+            }
+        } catch (Throwable ignored) {
         }
     }
 }
