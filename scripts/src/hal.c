@@ -237,6 +237,59 @@ static int patch_hal_camera_qcom(uint8_t *buf, size_t sz) {
         };
         edits += install_rx_cave_u32(buf, sz, hpos + 16, 16, 0x60, ltm151_cave, ARRAY_LEN(ltm151_cave));
     }
+
+    /* T6: Camera2 3rd-party cap unlock (Main 32.14s / ISO 6400 + UW 16.1s / ISO 6400) */
+    edits += patch_rx_unique(buf, sz, CAMQCOM_T6_ISO_CTX, sizeof(CAMQCOM_T6_ISO_CTX), 12, ASF331_BYPASS_REP, 4);
+    edits += patch_rx_unique(buf, sz, CAMQCOM_T6_EXP_CTX, sizeof(CAMQCOM_T6_EXP_CTX), 12, ASF331_BYPASS_REP, 4);
+    edits += patch_rx_unique(buf, sz, CAMQCOM_T6_DUR_CTX, sizeof(CAMQCOM_T6_DUR_CTX), 12, ASF331_BYPASS_REP, 4);
+
+    /* T9: DW9800V CalibrateActuatorDriverData hard safety cap <= 920 DAC */
+    if (find_rx_unique(buf, sz, CAMQCOM_T9_CAP920_CTX, sizeof(CAMQCOM_T9_CAP920_CTX), &hpos)) {
+        static const uint32_t cap920_cave[4] = {
+            0x5280730au, 0x6b0a027fu, 0x1a93c153u, 0x6b33a2ffu
+        };
+        edits += install_rx_cave_u32(buf, sz, hpos + 20, 16, 0x20, cap920_cave, ARRAY_LEN(cap920_cave));
+    }
+
+    /* T1A: Advertise 2560x1440 (2.7K) on Main 1x OV64B40 (replace unused 1600x900, exact 2 hits) */
+    {
+        static const uint8_t pat_1600[24] = {
+            0x40,0x06,0x00,0x00, 0xb0,0x04,0x00,0x00,
+            0x40,0x06,0x00,0x00, 0x84,0x03,0x00,0x00,
+            0x40,0x06,0x00,0x00, 0xd0,0x02,0x00,0x00
+        };
+        static const uint8_t rep_2560[8] = {
+            0x00,0x0a,0x00,0x00, 0xa0,0x05,0x00,0x00
+        };
+        size_t hits[3], nhits = 0, p = 0;
+        while ((p = find_bytes(buf, sz, pat_1600, sizeof(pat_1600), p)) != (size_t)-1) {
+            if ((p & 3) == 0 && nhits < 3) hits[nhits++] = p;
+            p += 4;
+        }
+        if (nhits >= 1 && nhits <= 2) {
+            for (size_t i = 0; i < nhits; i++) {
+                memcpy(buf + hits[i] + 8, rep_2560, sizeof(rep_2560));
+                edits++;
+            }
+        }
+    }
+
+    /* Item #3A: Zero-alloc C-Log fast-path in IPELTM151/IPEGTM121::Configure (Photo/SDR bit-identical) */
+    if (find_rx_unique(buf, sz, CAMQCOM_LTM151_CLOG_CTX, sizeof(CAMQCOM_LTM151_CLOG_CTX), &hpos)) {
+        static const uint32_t ltm151_clog_cave[4] = {
+            0x3941d369u, 0x7100013fu, 0xb9401a69u, 0x1a890109u
+        };
+        edits += install_rx_cave_u32(buf, sz, hpos + 24, 16, 0x20,
+                                     ltm151_clog_cave, ARRAY_LEN(ltm151_clog_cave));
+    }
+    if (find_rx_unique(buf, sz, CAMQCOM_GTM121_CLOG_CTX, sizeof(CAMQCOM_GTM121_CLOG_CTX), &hpos)) {
+        static const uint32_t gtm121_clog_cave[7] = {
+            0xf9478a89u, 0xb40000a9u, 0x3941d129u, 0x35000069u,
+            0x2a0803e9u, 0x14000002u, 0xb9401a69u
+        };
+        edits += install_rx_cave_u32(buf, sz, hpos + 28, 16, 0x20,
+                                     gtm121_clog_cave, ARRAY_LEN(gtm121_clog_cave));
+    }
     return edits;
 }
 
@@ -385,6 +438,17 @@ static int patch_hal_chi_override(uint8_t *buf, size_t sz) {
         };
         edits += install_rx_cave_u32(buf, sz, m0_pos + 12, 16, 0x80, m0_cave, ARRAY_LEN(m0_cave));
     }
+
+    /* T8: Force ISZ OFF on all video sessions (keep Photo 2x bright-light ISZ ON) */
+    size_t isz_pos = 0;
+    if (find_rx_unique(buf, sz, CHI_ISZ_VIDEO_OFF_CTX, sizeof(CHI_ISZ_VIDEO_OFF_CTX), &isz_pos)) {
+        static const uint32_t isz_cave[18] = {
+            0x52800029u, 0xf9407beau, 0xb400020au, 0xb940014bu, 0x340001cbu, 0xf940054au,
+            0xb400018au, 0xf840854cu, 0xb400010cu, 0x3940498du, 0x360000cdu, 0xb940218du,
+            0x5282008eu, 0x6b0e01bfu, 0x54000040u, 0x52800009u, 0x7100056bu, 0x54fffec1u
+        };
+        edits += install_rx_cave_u32(buf, sz, isz_pos + 16, 16, 0x50, isz_cave, ARRAY_LEN(isz_cave));
+    }
     return edits;
 }
 
@@ -418,14 +482,28 @@ static int patch_hal_imx355_drv(uint8_t *buf, size_t sz) {
         0x61,0x58,0x21,0x1e, 0x29,0xe0,0x19,0x1e, 0x2a,0x7d,0x08,0x53,
         0x09,0x0c,0x00,0xb9, 0x41,0x01,0x23,0x1e
     };
+    int edits = 0;
     size_t pos = find_bytes(buf, sz, pat, sizeof(pat), 0);
-    if (pos == (size_t)-1 || find_bytes(buf, sz, pat, sizeof(pat), pos + 4) != (size_t)-1) return 0;
-    wr32(buf + pos +  0, 0x1e201001u);
-    wr32(buf + pos +  4, 0x1e215861u);
-    wr32(buf + pos +  8, 0x1e19e029u);
-    wr32(buf + pos + 12, 0xb9000c09u);
-    wr32(buf + pos + 16, 0x1e03e121u);
-    return 1;
+    if (pos != (size_t)-1 && find_bytes(buf, sz, pat, sizeof(pat), pos + 4) == (size_t)-1) {
+        wr32(buf + pos +  0, 0x1e201001u);
+        wr32(buf + pos +  4, 0x1e215861u);
+        wr32(buf + pos +  8, 0x1e19e029u);
+        wr32(buf + pos + 12, 0xb9000c09u);
+        wr32(buf + pos + 16, 0x1e03e121u);
+        edits++;
+    }
+    /* T5: Fix Sony CIT_LSHIFT (0x3060) FLL shift + verticalOffset>=10 boundary guard (ofilm & sunny) */
+    size_t hpos = 0;
+    if (find_rx_unique(buf, sz, IMX355_LSHIFT_CTX, sizeof(IMX355_LSHIFT_CTX), &hpos)) {
+        static const uint32_t lshift_cave[19] = {
+            0x529ffea9u, 0x6b09015fu, 0x540000e9u, 0x71001d9fu, 0x54000063u,
+            0x2a0903eau, 0x14000003u, 0x53017d4au, 0x1100058cu,
+            0xb940142du, 0x1acc25adu, 0x11002949u, 0x6b0901bfu, 0x1a8d312du,
+            0x529fffe9u, 0x6b0901bfu, 0x1a8d812du, 0xb900142du, 0xb940082du
+        };
+        edits += install_rx_cave_u32(buf, sz, hpos + 12, 16, 0x60, lshift_cave, ARRAY_LEN(lshift_cave));
+    }
+    return edits;
 }
 
 int cmd_patch_hal(const char *kind, const char *src, const char *dst) {

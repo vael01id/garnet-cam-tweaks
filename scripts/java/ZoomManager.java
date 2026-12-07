@@ -1,14 +1,30 @@
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.app.Application;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.content.res.Resources;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
+import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.TonemapCurve;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
 import android.media.CamcorderProfile;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
@@ -35,13 +51,24 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.util.Range;
 import android.util.Size;
+import android.util.SparseBooleanArray;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.Surface;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
 import android.view.animation.LinearInterpolator;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -49,12 +76,17 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.WeakHashMap;
 
 /**
@@ -66,7 +98,8 @@ import java.util.WeakHashMap;
  * ("ZoomManager" / "apply"). Fully ProGuard-independent.
  */
 public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, InvocationHandler,
-        Runnable, SurfaceTexture.OnFrameAvailableListener {
+        Runnable, SurfaceTexture.OnFrameAvailableListener, View.OnClickListener,
+        ViewGroup.OnHierarchyChangeListener {
     private static final int ROLE_TICK = 0;
     private static final int ROLE_OG_RES = 1;
     private static final int ROLE_OG_CLICK = 2;
@@ -76,9 +109,32 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
     private static final int ROLE_THUMB = 6;
     private static final int ROLE_FRAME_CB = 7;
     private static final int ROLE_TOAST = 8;
+    // Reserved ROLE IDs: 13..14 Dual Video, 15..17 C-Log Pill & Shared Lifecycle, 20..22 Video Torch Pill
+    private static final int ROLE_DUAL_RES = 13;
+    private static final int ROLE_DUAL_CLICK = 14;
+    private static final int ROLE_CLOG_PILL_CLICK = 15;
+    private static final int ROLE_CLOG_PILL_SYNC = 16;
+    private static final int ROLE_CLOG_PILL_LC = 17;
+    private static final int ROLE_CLOG_RELOAD = 18;
+    private static final int ROLE_TORCH_SYNC = 20;
+    private static final int ROLE_TORCH_CLICK = 21;
+    private static final int ROLE_TORCH_IPC = 22;
+    private static final int ROLE_EXPAND_POST = 23;
+    private static final int ROLE_TOP_EXPAND_ITEM = 24;
     private static final int OG_CONFIG_ITEM_ID = 777;
+    private static final int MODE_DUAL_VIDEO_ITEM_ID = 780;
+    private static final int TARGET_MODE_DUAL_VIDEO = 204;
     private static final String OG_PREFS_NAME = "garnet_cam_tweaks";
     private static final String OG_PREF_KEY = "open_gate_43";
+    private static final String PREF_CLOG_TIER_KEY = "clog_bitrate_tier";
+    private static final String PREF_VIDEO_TORCH_MA = "video_torch_ma";
+    private static final String TAG_PILL_BAR = "garnet_pill_bar";
+    private static final String TAG_CLOG_PILL = "garnet_clog_pill";
+    private static final String TAG_TORCH_PILL = "garnet_torch_pill";
+    private static final int TORCH_DAEMON_PORT = 27419;
+    private static final int TORCH_LOW_MA = 70;
+    private static final int TORCH_MED_MA = 130;
+    private static final int TORCH_HIGH_MA = 200;
     private static final ZoomManager TICK_LISTENER = new ZoomManager(ROLE_TICK);
     private final int role;
     private static final String TAG = "GarnetZoomSmoother";
@@ -126,15 +182,79 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
     private static Method cachedGlobalGetBool = null;
     private static Method cachedGlobalGetInt = null;
     private static Method cachedGlobalGetStr = null;
+    private static Class<?> cachedRepoCls = null;
+    private static Object cachedDataConfig = null;
+    private static Method cachedConfigGetStr = null;
+    private static Method cachedConfigEditor = null;
+    private static Method cachedConfigPutStr = null;
+    private static Method cachedConfigApply = null;
+    private static Object cachedDataRunning = null;
+    private static Method cachedRunningGetStr = null;
     private static Boolean lastLoggedVideoLog = null;
-    private static boolean compatSatLookupDone = false;
-    private static Object cachedCompatImpl = null;
-    private static Method cachedApplySaturation = null;
 
-    // Open Gate 4:3 toggle & CamcorderProfile override state
+    // Open Gate 4:3, Native 2.7K selector, & C-Log Bitrate Pill state
     private static boolean openGateLoaded = false;
     private static boolean openGateEnabled = false;
+    private static String lastQualityWhenOgOn = null;
+    private static int clogBitrateTier = 1; // 0=65M/35M, 1=85M/45M (default), 2=100M/55M (HEVC)
+    private static boolean sLastVideoHevc = true;
+    private static boolean sClogPillShown = false;
+    private static boolean sClogLifecycleRegistered = false;
+    private static WeakReference<Activity> sClogActivity = null;
+    private static Runnable sPendingClogSync = null;
+    private static Runnable sPendingClogReload = null;
+
+    // Cached reflection handles for ComponentConfigVideoQuality (native 2.7K injection)
+    private static Class<?> cachedCcvqCls = null;
+    private static Class<?> cachedP0aCls = null;
+    private static Field fldCcvqA = null;
+    private static Field fldCcvqB = null;
+    private static Field fldCcvqCaps = null;
+    private static Field fldCapsChars = null;
+    private static Field fldCcvqD = null;
+    private static Field fldCcvqSubQ = null;
+    private static Field fldCcvqSubF = null;
+    private static Field fldCcvqItems = null;
+    private static Field fldSubQItems = null;
+    private static Field fldSubFItems = null;
+    private static Field fldCdiValue = null;
+    private static Field fldCdiIsText = null;
+    private static Field fldP0aList = null;
+    private static Field fldP0aB = null;
+    private static Field fldP0aC = null;
+    private static Field fldP0aD = null;
+    private static Field fldP0aE = null;
+    private static Field fldP0aF = null;
+    private static Method mSubQRebuild = null;
+    private static Method mSubFRebuild = null;
+    private static Method mCcvqGetPrefVal = null;
+
+    // Cached 1440 native vector badge bitmaps (white & selected gold) & UI view reflection handles
+    private static Bitmap cached1440WhiteBmp = null;
+    private static Bitmap cached1440GoldBmp = null;
+    private static float cached27kBmpDensity = 0f;
+    private static int cachedTopExpandViewId = 0;
+    private static final String TAG_TOP_EXPAND_HOOKED = "garnet_top_expand_hooked";
+    private static Field fldVqStartView = null;
+    private static Method mVqSetStartDesc = null;
+    private static Method mVqSetEndDesc = null;
+    private static Field fldLabelMainIv = null;
+
     private static int cachedOgIconRes = 0;
+    private static int cachedDualIconRes = 0;
+    private static Method cachedGlobalEditor = null;
+    private static Method cachedGlobalPutInt = null;
+    private static boolean cachedGlobalPutIntFirst = true;
+    private static Method cachedGlobalApply = null;
+    private static Method cachedOnModeSelected = null;
+
+    // Video Torch intensity pill & daemon IPC state (Item #5)
+    private static boolean sTorchPrefLoaded = false;
+    private static int sVideoTorchMa = TORCH_MED_MA;
+    private static boolean sVideoTorchActive = false;
+    private static Runnable sPendingTorchSync = null;
+    private static Handler sTorchIpcHandler = null;
+    private static final Object TORCH_IPC_LOCK = new Object();
     private static Class<?> cachedExtraResCls = null;
     private static Field cachedResIconFld = null;
     private static Field cachedResBgFld = null;
@@ -217,6 +337,33 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                 } catch (Throwable ignored) {
                 }
                 break;
+            case ROLE_CLOG_PILL_SYNC:
+                runClogPillSync((Activity) arg0);
+                break;
+            case ROLE_CLOG_RELOAD:
+                runClogTierReload((Activity) arg0);
+                break;
+            case ROLE_TORCH_SYNC:
+                runTorchSync(argInt);
+                break;
+            case ROLE_TORCH_IPC:
+                sendTorchDaemonCmd((String) arg0);
+                break;
+            case ROLE_EXPAND_POST:
+                applyExpand1440Drawable((View) arg0);
+                break;
+            case ROLE_TOP_EXPAND_ITEM:
+                polishTopBarExpandChild((View) arg0);
+                break;
+        }
+    }
+
+    @Override
+    public void onClick(View v) {
+        if (role == ROLE_CLOG_PILL_CLICK) {
+            handleClogPillClick(v);
+        } else if (role == ROLE_TORCH_CLICK) {
+            handleTorchPillClick(v);
         }
     }
 
@@ -236,11 +383,26 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         if ("hashCode".equals(name)) return Integer.valueOf(System.identityHashCode(proxy));
         if ("equals".equals(name)) return Boolean.valueOf(args != null && args.length == 1 && proxy == args[0]);
         if ("toString".equals(name)) return "GarnetOpenGateProxy@" + role;
-        if (role == ROLE_OG_RES) {
-            return buildOpenGateResource();
+        if (role == ROLE_CLOG_PILL_LC) {
+            return handleClogLifecycleCallback(name, args);
         }
-        if (role == ROLE_OG_CLICK && args != null && args.length >= 1 && args[0] instanceof View) {
-            handleOpenGateClick((View) args[0]);
+        if (role == ROLE_OG_RES) {
+            return buildExtraToggleResource(
+                    "Open Gate",
+                    openGateEnabled ? "Open Gate, On" : "Open Gate, Off",
+                    openGateEnabled,
+                    cachedOgIconRes);
+        }
+        if (role == ROLE_DUAL_RES) {
+            return buildExtraToggleResource(
+                    "Dual Video",
+                    "Dual Video, Switch mode",
+                    false,
+                    cachedDualIconRes);
+        }
+        if (args != null && args.length >= 1 && args[0] instanceof View) {
+            if (role == ROLE_OG_CLICK) handleVideoToggleClick((View) args[0], OG_CONFIG_ITEM_ID);
+            else if (role == ROLE_DUAL_CLICK) handleDualVideoClick((View) args[0]);
         }
         return null;
     }
@@ -250,7 +412,20 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         if (obj instanceof CaptureRequest.Builder) {
             return applyVideoLog((CaptureRequest.Builder) obj);
         }
+        if (obj instanceof MediaFormat) {
+            applyMediaFormat((MediaFormat) obj);
+            return null;
+        }
         try {
+            if (obj instanceof View && tryPolishVideoQualityUi((View) obj)) {
+                return null;
+            }
+            if (tryInject27kQuality(obj)) {
+                return null;
+            }
+            if (tryOverrideAudioSource(obj)) {
+                return null;
+            }
             if (tryTagLivePhoto(obj)) {
                 return null;
             }
@@ -660,12 +835,18 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         try {
             ensureOpenGatePref(null);
             int curMode = getCurrentMode();
-            if (openGateEnabled && (curMode == 162 || curMode == 180)) {
+            if (openGateEnabled) {
+                syncOpenGateProp();
+            }
+            if (isOpenGateEffective(curMode)) {
+                String qVal = getActiveVideoQuality(curMode);
+                int ogFps = (qVal != null && qVal.endsWith(",24")) ? 24 : 30;
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                        Range.create(Integer.valueOf(30), Integer.valueOf(30)));
+                        Range.create(Integer.valueOf(ogFps), Integer.valueOf(ogFps)));
             }
             boolean active = isProVideoLogEnabled();
-            if (lastLoggedVideoLog == null || lastLoggedVideoLog.booleanValue() != active) {
+            boolean changed = (lastLoggedVideoLog == null || lastLoggedVideoLog.booleanValue() != active);
+            if (changed) {
                 lastLoggedVideoLog = Boolean.valueOf(active);
                 Log.i(TAG, "videoLog curve " + (active ? "enabled" : "disabled"));
             }
@@ -675,7 +856,8 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                 builder.set(CaptureRequest.TONEMAP_CURVE, getLogCurve());
                 builder.set(CaptureRequest.EDGE_MODE,
                         Integer.valueOf(CaptureRequest.EDGE_MODE_OFF));
-                applyCompatSaturation(builder, 2);
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE,
+                        Integer.valueOf(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL));
                 synchronized (logAppliedBuilders) {
                     logAppliedBuilders.put(builder, Boolean.TRUE);
                 }
@@ -689,9 +871,14 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                             Integer.valueOf(CaptureRequest.TONEMAP_MODE_HIGH_QUALITY));
                     builder.set(CaptureRequest.EDGE_MODE,
                             Integer.valueOf(CaptureRequest.EDGE_MODE_FAST));
-                    applyCompatSaturation(builder, 3);
+                    builder.set(CaptureRequest.NOISE_REDUCTION_MODE,
+                            Integer.valueOf(CaptureRequest.NOISE_REDUCTION_MODE_FAST));
                 }
             }
+            if (changed || sClogPillShown != active) {
+                syncClogPillAsync(null);
+            }
+            onCameraBuilderTorchCheck(builder);
         } catch (Throwable t) {
             Log.e(TAG, "applyVideoLog error", t);
         }
@@ -737,6 +924,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                             cachedGlobalGetBool = mg;
                             cachedGlobalGetInt = mi;
                             cachedGlobalGetStr = ms;
+                            cachedRepoCls = repoCls;
                             Log.i(TAG, "bound DataItemGlobal " + candidates[i] + "." + m.getName()
                                     + " -> " + obj.getClass().getName());
                             return true;
@@ -793,29 +981,6 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         }
     }
 
-    private static void applyCompatSaturation(CaptureRequest.Builder builder, int level) {
-        try {
-            if (!compatSatLookupDone) {
-                compatSatLookupDone = true;
-                ClassLoader cl = ZoomManager.class.getClassLoader();
-                Class<?> compatCls = Class.forName(
-                        "com.android.camera2.compat.MiCameraCompat", false, cl);
-                Object impl = compatCls.getMethod("instance").invoke(null);
-                if (impl != null) {
-                    Method m = impl.getClass().getMethod(
-                            "applySaturation", CaptureRequest.Builder.class, int.class);
-                    m.setAccessible(true);
-                    cachedCompatImpl = impl;
-                    cachedApplySaturation = m;
-                }
-            }
-            if (cachedCompatImpl != null && cachedApplySaturation != null) {
-                cachedApplySaturation.invoke(cachedCompatImpl, builder, Integer.valueOf(level));
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
     private static TonemapCurve getLogCurve() {
         TonemapCurve c = cachedLogCurve;
         if (c != null) {
@@ -863,9 +1028,71 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         return null;
     }
 
+    private static boolean ensureDataRunning() {
+        if (cachedDataRunning != null && cachedRunningGetStr != null) return true;
+        if (!ensureDataGlobal() || cachedRepoCls == null) return false;
+        try {
+            for (Method m : cachedRepoCls.getDeclaredMethods()) {
+                if (!Modifier.isStatic(m.getModifiers()) || m.getParameterTypes().length != 0) continue;
+                try {
+                    m.setAccessible(true);
+                    Object obj = m.invoke(null);
+                    if (obj == null) continue;
+                    Method ma = obj.getClass().getMethod("a");
+                    if (ma.getReturnType() == String.class
+                            && "camera_running".equals(ma.invoke(obj))) {
+                        Method gs = findTwoArgGetter(obj.getClass(), "l", String.class);
+                        if (gs != null) {
+                            cachedDataRunning = obj;
+                            cachedRunningGetStr = gs;
+                            return true;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static String getRunningString(String key, String def) {
+        try {
+            if (!ensureDataRunning() || cachedRunningGetStr == null) return def;
+            Object v = cachedRunningGetStr.invoke(cachedDataRunning, key, def);
+            return (v instanceof String) ? (String) v : def;
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
+    private static boolean isProMacroLens(int mode) {
+        return mode == 180 && "macro".equals(getConfigString("pref_camera_pro_video_lens", "wide"));
+    }
+
+    private static boolean isVideoSuperEisOrMacro(int mode) {
+        if ("ON".equals(getRunningString("pref_camera_macro_scene_mode_key_" + mode, "OFF"))) {
+            return true;
+        }
+        String eisKey = (mode == 162) ? "pref_camera_super_eis" : ("pref_camera_super_eis_" + mode);
+        String eisVal = getRunningString(eisKey, "OFF");
+        return eisVal != null && !eisVal.isEmpty() && !"OFF".equalsIgnoreCase(eisVal);
+    }
+
+    private static boolean isOpenGateSupportedNow(int mode) {
+        return (mode == 162 || mode == 180)
+                && !"1".equals(getGlobalCamId())
+                && !isProMacroLens(mode)
+                && !isVideoSuperEisOrMacro(mode);
+    }
+
+    private static boolean isOpenGateEffective(int mode) {
+        return openGateEnabled && isOpenGateSupportedNow(mode);
+    }
+
     private static void syncOpenGateProp() {
         try {
-            if (openGateEnabled) {
+            if (isOpenGateEffective(getCurrentMode())) {
                 System.setProperty("4x3", "1");
             } else {
                 System.clearProperty("4x3");
@@ -874,17 +1101,1642 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         }
     }
 
-    private static void ensureOpenGatePref(Context hint) {
-        if (openGateLoaded) return;
-        Context ctx = resolveAppContext(hint);
-        if (ctx == null) return;
+    private static boolean ensureDataConfig() {
+        if (cachedDataConfig != null && cachedConfigGetStr != null) return true;
+        if (!ensureDataGlobal() || cachedRepoCls == null) return false;
         try {
-            SharedPreferences sp = ctx.getSharedPreferences(OG_PREFS_NAME, Context.MODE_PRIVATE);
-            openGateEnabled = sp.getBoolean(OG_PREF_KEY, false);
-            openGateLoaded = true;
-            syncOpenGateProp();
-            Log.i(TAG, "OpenGate pref loaded: " + openGateEnabled);
+            for (Method m : cachedRepoCls.getDeclaredMethods()) {
+                if (!Modifier.isStatic(m.getModifiers()) || m.getParameterTypes().length != 0) continue;
+                try {
+                    m.setAccessible(true);
+                    Object obj = m.invoke(null);
+                    if (obj == null) continue;
+                    Method ma = obj.getClass().getMethod("a");
+                    Object tag = (ma.getReturnType() == String.class) ? ma.invoke(obj) : null;
+                    if (tag instanceof String && ((String) tag).startsWith("camera_settings_simple_mode_local_")) {
+                        Method gs = findTwoArgGetter(obj.getClass(), "l", String.class);
+                        Method ed = null, ps = null, ap = null;
+                        for (Class<?> c = obj.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                            for (Method dm : c.getDeclaredMethods()) {
+                                Class<?>[] pt = dm.getParameterTypes();
+                                Class<?> rt = dm.getReturnType();
+                                if (pt.length == 2 && pt[0] == String.class && pt[1] == String.class
+                                        && rt != String.class && rt != void.class && !rt.isPrimitive()) {
+                                    if (ps == null || "q".equals(dm.getName())) { dm.setAccessible(true); ps = dm; }
+                                } else if (pt.length == 0 && rt == c && ("f".equals(dm.getName()) || ed == null)) {
+                                    dm.setAccessible(true); ed = dm;
+                                } else if (pt.length == 0 && rt == void.class && "b".equals(dm.getName())) {
+                                    dm.setAccessible(true); ap = dm;
+                                }
+                            }
+                        }
+                        if (gs != null) {
+                            cachedDataConfig = obj;
+                            cachedConfigGetStr = gs;
+                            cachedConfigEditor = ed;
+                            cachedConfigPutStr = ps;
+                            cachedConfigApply = ap;
+                            Log.i(TAG, "bound DataItemConfig " + cachedRepoCls.getName() + "." + m.getName()
+                                    + " tag=" + tag + " ps=" + (ps != null ? ps.getName() : "null"));
+                            return true;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
         } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static String getConfigString(String key, String def) {
+        try {
+            if (!ensureDataConfig() || cachedConfigGetStr == null) return def;
+            Object v = cachedConfigGetStr.invoke(cachedDataConfig, key, def);
+            return (v instanceof String) ? (String) v : def;
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
+    private static void putConfigString(String key, String val) {
+        try {
+            if (!ensureDataConfig() || cachedConfigPutStr == null) return;
+            Object ed = (cachedConfigEditor != null) ? cachedConfigEditor.invoke(cachedDataConfig) : cachedDataConfig;
+            if (ed == null) ed = cachedDataConfig;
+            cachedConfigPutStr.invoke(ed, key, val);
+            if (cachedConfigApply != null) cachedConfigApply.invoke(ed);
+        } catch (Throwable t) {
+            Log.e(TAG, "putConfigString error: " + key, t);
+        }
+    }
+
+    private static boolean isProNonWideLens() {
+        String lens = getConfigString("pref_camera_pro_video_lens", "wide");
+        return lens != null && !lens.isEmpty() && !"wide".equals(lens);
+    }
+
+    private static boolean isProUltraWideLens() {
+        String lens = getConfigString("pref_camera_pro_video_lens", "wide");
+        return "ultra".equals(lens) || "ultra_wide".equals(lens);
+    }
+
+    private static void applyMediaFormat(MediaFormat fmt) {
+        try {
+            String mime = fmt.getString(MediaFormat.KEY_MIME);
+            if (mime == null || !mime.startsWith("video/")) return;
+            ensureOpenGatePref(null);
+            boolean hevc = "video/hevc".equals(mime);
+            sLastVideoHevc = hevc;
+            boolean logOn = isProVideoLogEnabled();
+            int w = fmt.containsKey(MediaFormat.KEY_WIDTH)
+                    ? fmt.getInteger(MediaFormat.KEY_WIDTH) : 1920;
+            int h = fmt.containsKey(MediaFormat.KEY_HEIGHT)
+                    ? fmt.getInteger(MediaFormat.KEY_HEIGHT) : 1080;
+            int fps = fmt.containsKey(MediaFormat.KEY_FRAME_RATE)
+                    ? fmt.getInteger(MediaFormat.KEY_FRAME_RATE) : 30;
+            int curBr = fmt.containsKey(MediaFormat.KEY_BIT_RATE)
+                    ? fmt.getInteger(MediaFormat.KEY_BIT_RATE) : 0;
+            Log.i(TAG, "MediaFormat IN: " + fmt);
+
+            if (logOn) {
+                int tier = clogBitrateTier;
+                if (tier < 0 || tier > 2) tier = 1;
+                int logBr = getClogBitrate(w, h, hevc);
+                fmt.setInteger(MediaFormat.KEY_BIT_RATE, logBr);
+                // Target 3: Canon Log VPU Quality Hack (0.5s GOP + per-tier MAX_QP; daily SDR untouched)
+                fmt.setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, 0.5f);
+                int nP = Math.max(1, Math.round(fps * 0.5f) - 1);
+                fmt.setInteger("vendor.qti-ext-enc-intra-period.n-pframes", nP);
+                fmt.setInteger("vendor.qti-ext-enc-intra-period.n-bframes", 0);
+                int qpI = (tier == 0) ? 27 : (tier == 2 ? 21 : 24);
+                int qpP = (tier == 0) ? 29 : (tier == 2 ? 23 : 26);
+                int qpB = (tier == 0) ? 31 : (tier == 2 ? 25 : 28);
+                fmt.setInteger("video-qp-i-min", 1);
+                fmt.setInteger("video-qp-i-max", qpI);
+                fmt.setInteger("video-qp-p-min", 1);
+                fmt.setInteger("video-qp-p-max", qpP);
+                fmt.setInteger("video-qp-b-min", 1);
+                fmt.setInteger("video-qp-b-max", qpB);
+            } else if (curBr > 100000000) {
+                fmt.setInteger(MediaFormat.KEY_BIT_RATE, 100000000);
+            }
+            Log.i(TAG, "MediaFormat OUT: " + fmt);
+        } catch (Throwable t) {
+            Log.e(TAG, "applyMediaFormat error", t);
+        }
+    }
+
+    private static boolean tryOverrideAudioSource(Object obj) {
+        Class<?> cls = obj.getClass();
+        boolean hasAf = false, hasAr = false;
+        for (Field f : cls.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())) continue;
+            if (f.getType() == AudioFormat.class) hasAf = true;
+            else if (f.getType() == AudioRecord.class) hasAr = true;
+        }
+        if (!hasAf || !hasAr) return false;
+        // Target 4: AudioSource.UNPROCESSED (9) in Pro Video Canon Log (zero AGC pumping, matched stereo);
+        // daily SDR video keeps native AudioSource.CAMCORDER (5).
+        if (!isProVideoLogEnabled()) return true;
+        try {
+            for (Field f : cls.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType() != int.class) continue;
+                f.setAccessible(true);
+                int cur = f.getInt(obj);
+                if (cur == 5 || cur == 1 || cur == 6) {
+                    f.setInt(obj, 9);
+                    Log.i(TAG, "AudioSource override: " + cur + " -> 9 (field " + f.getName() + ")");
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "tryOverrideAudioSource error", t);
+        }
+        return true;
+    }
+
+    private static void ensureOpenGatePref(Context hint) {
+        if (!openGateLoaded) {
+            Context ctx = resolveAppContext(hint);
+            if (ctx != null) {
+                try {
+                    SharedPreferences sp = ctx.getSharedPreferences(OG_PREFS_NAME, Context.MODE_PRIVATE);
+                    openGateEnabled = sp.getBoolean(OG_PREF_KEY, false);
+                    int tier = sp.getInt(PREF_CLOG_TIER_KEY, 1);
+                    clogBitrateTier = (tier < 0 || tier > 2) ? 1 : tier;
+                    openGateLoaded = true;
+                    syncOpenGateProp();
+                    Log.i(TAG, "VPU prefs loaded: og=" + openGateEnabled
+                            + " clogTier=" + clogBitrateTier);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static void persistOpenGatePref(Context hint) {
+        Context app = resolveAppContext(hint);
+        if (app == null) return;
+        try {
+            app.getSharedPreferences(OG_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(OG_PREF_KEY, openGateEnabled)
+                    .putInt(PREF_CLOG_TIER_KEY, clogBitrateTier)
+                    .apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String getActiveVideoQuality(int mode) {
+        String key = (mode == 180 || mode == 164)
+                ? "pref_camera_pro_video_quality" : "pref_video_quality_key";
+        return getConfigString(key, "6");
+    }
+
+    // ==================== Native 2.7K (2560x1440 @ 24/30/60fps) Selector Injection ====================
+    private static void ensureMutableListField(Field fItems, Object holder) {
+        if (fItems == null || holder == null) return;
+        try {
+            Object raw = fItems.get(holder);
+            if (raw instanceof List && !(raw instanceof ArrayList)) {
+                fItems.set(holder, new ArrayList<Object>((List<?>) raw));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static int getSensorActiveWidth(Object ccvqObj) {
+        if (fldCcvqCaps == null || fldCapsChars == null || ccvqObj == null) return -1;
+        try {
+            Object caps = fldCcvqCaps.get(ccvqObj);
+            if (caps == null) return -1;
+            Object ccObj = fldCapsChars.get(caps);
+            if (!(ccObj instanceof CameraCharacteristics)) return -1;
+            Rect r = ((CameraCharacteristics) ccObj).get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            return (r != null) ? r.width() : -1;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static Object buildFallbackP0a(boolean seesawMutex) {
+        if (cachedP0aCls == null) return null;
+        try {
+            Object p = newBlankInstance(cachedP0aCls);
+            if (p == null) return null;
+            if (fldP0aList != null) fldP0aList.set(p, null);
+            if (fldP0aB != null) fldP0aB.setInt(p, 0xbb900);
+            if (fldP0aC != null) fldP0aC.setInt(p, 0x500);
+            if (fldP0aD != null) fldP0aD.setInt(p, 120);
+            if (fldP0aE != null) fldP0aE.setInt(p, 24);
+            if (fldP0aF != null) fldP0aF.setBoolean(p, seesawMutex);
+            return p;
+        } catch (Throwable t) {
+            Log.e(TAG, "buildFallbackP0a error", t);
+            return null;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean tryInject27kQuality(Object obj) {
+        Class<?> cls = obj.getClass();
+        if (cachedCcvqCls != null) {
+            if (cls != cachedCcvqCls) return false;
+        } else {
+            if (!probeCcvqClass(cls)) return false;
+        }
+        try {
+            // Bug #1 guard: b0.U.v(0x0094) calls mItems.clear() on non-video mode switch; keep mutable ArrayList always.
+            ensureMutableListField(fldCcvqItems, obj);
+            Object subQ = (fldCcvqSubQ != null) ? fldCcvqSubQ.get(obj) : null;
+            Object subF = (fldCcvqSubF != null) ? fldCcvqSubF.get(obj) : null;
+            ensureMutableListField(fldSubQItems, subQ);
+            ensureMutableListField(fldSubFItems, subF);
+
+            ensureOpenGatePref(null);
+            int mode = getCurrentMode();
+            if (mode != 162 && mode != 180) {
+                syncClogPillAsync(null);
+                return true;
+            }
+
+            String curVal = getActiveVideoQuality(mode);
+            if (openGateEnabled) {
+                if (lastQualityWhenOgOn == null) {
+                    lastQualityWhenOgOn = curVal;
+                } else if (curVal != null && !curVal.equals(lastQualityWhenOgOn)) {
+                    openGateEnabled = false;
+                    lastQualityWhenOgOn = null;
+                    syncOpenGateProp();
+                    persistOpenGatePref(null);
+                    Log.i(TAG, "OpenGate auto-cleared on resolution switch -> " + curVal);
+                }
+            } else {
+                syncOpenGateProp();
+            }
+
+            boolean isFront = "1".equals(getGlobalCamId());
+            boolean isMacroOrEis = isProMacroLens(mode) || isVideoSuperEisOrMacro(mode);
+            boolean isProUw = (mode == 180 && isProUltraWideLens());
+            boolean isProBlockedLens = (mode == 180 && isProNonWideLens() && !isProUw);
+            if (isFront || isMacroOrEis || isProBlockedLens) {
+                syncOpenGateProp();
+                syncClogPillAsync(null);
+                return true;
+            }
+
+            SparseBooleanArray arrA = (SparseBooleanArray) fldCcvqA.get(obj);
+            SparseBooleanArray arrB = (fldCcvqB != null) ? (SparseBooleanArray) fldCcvqB.get(obj) : null;
+            if (arrA == null) {
+                syncClogPillAsync(null);
+                return true;
+            }
+
+            // Enable native 1440P (2560x1440): Wide 1x (OV64B40) gets 24/30/60fps; UW 0.6x (IMX355 3280x1848) gets 24/30fps.
+            int activeW = getSensorActiveWidth(obj);
+            boolean has4k30 = arrA.get(0x81e);
+            boolean can1440p = isProUw
+                    ? (activeW < 0 || activeW >= 3200)
+                    : ((activeW < 0 || activeW >= 3840) && has4k30);
+            if (!can1440p) {
+                syncClogPillAsync(null);
+                return true;
+            }
+
+            boolean allow60 = !isProUw && arrA.get(0x63c);
+            arrA.put(0x718, true);
+            arrA.put(0x71e, true);
+            if (allow60) arrA.put(0x73c, true);
+            else arrA.delete(0x73c);
+
+            if (arrB != null && arrB != arrA) {
+                arrB.put(0x718, true);
+                arrB.put(0x71e, true);
+                if (allow60) arrB.put(0x73c, true);
+                else arrB.delete(0x73c);
+            }
+
+            // Bug #1B: Lb0/U;.d is NULL in Video 162 & Pro Video 180; build valid fallback P0$a so SubQ/SubF never NPE.
+            Object p0a = fldCcvqD.get(obj);
+            Object effP0a = p0a;
+            if (effP0a == null) {
+                effP0a = buildFallbackP0a(mode == 180);
+            } else if (fldP0aList != null) {
+                Object rngObj = fldP0aList.get(effP0a);
+                if (rngObj instanceof List) {
+                    List<?> rngRaw = (List<?>) rngObj;
+                    if (!rngRaw.isEmpty()) {
+                        ArrayList<Object> rngMut = (rngRaw instanceof ArrayList)
+                                ? (ArrayList<Object>) rngRaw : new ArrayList<Object>(rngRaw);
+                        if (!rngMut.contains(Integer.valueOf(0x718))) rngMut.add(Integer.valueOf(0x718));
+                        if (!rngMut.contains(Integer.valueOf(0x71e))) rngMut.add(Integer.valueOf(0x71e));
+                        if (allow60 && !rngMut.contains(Integer.valueOf(0x73c))) rngMut.add(Integer.valueOf(0x73c));
+                        if (rngMut != rngRaw) fldP0aList.set(effP0a, rngMut);
+                    }
+                }
+            }
+
+            // Inject "7,60" (if allow60), "7", "7,24" into ComponentConfigVideoQuality.mItems (ALWAYS mutable ArrayList!)
+            if (fldCcvqItems != null) {
+                List<?> rawItems = (List<?>) fldCcvqItems.get(obj);
+                if (rawItems != null && !rawItems.isEmpty()) {
+                    if (fldCdiValue == null) {
+                        fldCdiValue = detectCdiValueField(rawItems);
+                    }
+                    if (fldCdiValue != null) {
+                        boolean has7 = false;
+                        boolean has760 = false;
+                        Object tmpl = null;
+                        int insertIdx = rawItems.size();
+                        for (int i = 0; i < rawItems.size(); i++) {
+                            Object it = rawItems.get(i);
+                            if (it == null) continue;
+                            Object vv = fldCdiValue.get(it);
+                            if ("7".equals(vv)) has7 = true;
+                            else if ("7,60".equals(vv)) has760 = true;
+                            if (tmpl == null && ("6".equals(vv) || "8".equals(vv))) tmpl = it;
+                            if (insertIdx == rawItems.size() && vv instanceof String
+                                    && (((String) vv).equals("6") || ((String) vv).startsWith("6,"))) {
+                                insertIdx = i;
+                            }
+                        }
+                        if ((!has7 && tmpl != null) || (has760 && !allow60)) {
+                            ArrayList<Object> updated = new ArrayList<Object>();
+                            for (int i = 0; i < rawItems.size(); i++) {
+                                Object it = rawItems.get(i);
+                                if (!allow60 && it != null && "7,60".equals(fldCdiValue.get(it))) continue;
+                                updated.add(it);
+                            }
+                            if (!has7 && tmpl != null) {
+                                int idx = Math.min(insertIdx, updated.size());
+                                if (allow60) {
+                                    Object c60 = cloneCdiItem(tmpl, "7,60", "1440P 60fps");
+                                    if (c60 != null) updated.add(idx++, c60);
+                                }
+                                Object c30 = cloneCdiItem(tmpl, "7", "1440P 30fps");
+                                if (c30 != null) updated.add(idx++, c30);
+                                Object c24 = cloneCdiItem(tmpl, "7,24", "1440P 24fps");
+                                if (c24 != null) updated.add(idx, c24);
+                            }
+                            fldCcvqItems.set(obj, updated);
+                        }
+                    }
+                }
+            }
+
+            // Rebuild native SubQuality & SubFPS components from updated SparseBooleanArray with non-null effP0a
+            if (effP0a != null) {
+                SparseBooleanArray copyA = arrA.clone();
+                if (subQ != null && mSubQRebuild != null) {
+                    mSubQRebuild.invoke(subQ, arrA, effP0a, copyA);
+                    ensureMutableListField(fldSubQItems, subQ);
+                    polishSubQuality27kLabel(subQ);
+                }
+
+                if (subF != null && mSubFRebuild != null) {
+                    String prefVal = curVal;
+                    if (mCcvqGetPrefVal != null) {
+                        try {
+                            Object pv = mCcvqGetPrefVal.invoke(obj, Integer.valueOf(mode));
+                            if (pv instanceof String && !((String) pv).isEmpty()) prefVal = (String) pv;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    int curHex = 0x600;
+                    if (prefVal != null) {
+                        if (prefVal.equals("7") || prefVal.startsWith("7,")) curHex = 0x700;
+                        else if (prefVal.equals("8") || prefVal.startsWith("8,")) curHex = 0x800;
+                        else if (prefVal.equals("5") || prefVal.startsWith("5,")) curHex = 0x500;
+                        else if (prefVal.equals("3001") || prefVal.startsWith("3001,")) curHex = 0xbb900;
+                    }
+                    mSubFRebuild.invoke(subF, arrA, effP0a, Integer.valueOf(curHex), copyA);
+                    ensureMutableListField(fldSubFItems, subF);
+                }
+            }
+
+            syncClogPillAsync(null);
+            Log.i(TAG, "Native 1440P injected (mode=" + mode + " w=" + activeW
+                    + " uw=" + isProUw + " allow60=" + allow60 + " p0aFb=" + (p0a == null) + " cur=" + curVal + ")");
+        } catch (Throwable t) {
+            Log.e(TAG, "tryInject27kQuality error", t);
+        }
+        return true;
+    }
+
+    private static boolean probeCcvqClass(Class<?> cls) {
+        try {
+            ArrayList<Field> sbas = new ArrayList<Field>();
+            Field subQ = null, subF = null;
+            Method mQ = null, mF = null;
+            Class<?> p0aCls = null;
+
+            for (Field f : cls.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                Class<?> ft = f.getType();
+                if (ft == SparseBooleanArray.class) {
+                    f.setAccessible(true);
+                    sbas.add(f);
+                } else if (!ft.isPrimitive() && ft != String.class && !ft.isArray()) {
+                    for (Method dm : ft.getDeclaredMethods()) {
+                        if (dm.getReturnType() != void.class) continue;
+                        Class<?>[] pt = dm.getParameterTypes();
+                        if (pt.length == 3 && pt[0] == SparseBooleanArray.class
+                                && pt[2] == SparseBooleanArray.class && subQ == null) {
+                            f.setAccessible(true);
+                            dm.setAccessible(true);
+                            subQ = f;
+                            mQ = dm;
+                            p0aCls = pt[1];
+                        } else if (pt.length == 4 && pt[0] == SparseBooleanArray.class
+                                && pt[2] == int.class && pt[3] == SparseBooleanArray.class && subF == null) {
+                            f.setAccessible(true);
+                            dm.setAccessible(true);
+                            subF = f;
+                            mF = dm;
+                        }
+                    }
+                }
+            }
+            if (sbas.size() < 2 || subQ == null || subF == null || p0aCls == null) return false;
+            sortFieldsByName(sbas);
+
+            Field fD = null;
+            Field fCaps = null;
+            Field fChars = null;
+            for (Field f : cls.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                Class<?> ft = f.getType();
+                if (ft == p0aCls && fD == null) {
+                    f.setAccessible(true);
+                    fD = f;
+                } else if (fCaps == null && !ft.isPrimitive() && ft != String.class
+                        && ft != SparseBooleanArray.class && ft != p0aCls
+                        && f != subQ && f != subF && !ft.isArray()
+                        && !ft.getName().startsWith("java.")) {
+                    for (Field cf : ft.getDeclaredFields()) {
+                        if (!Modifier.isStatic(cf.getModifiers()) && cf.getType() == CameraCharacteristics.class) {
+                            f.setAccessible(true);
+                            cf.setAccessible(true);
+                            fCaps = f;
+                            fChars = cf;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (fD == null) return false;
+
+            Field fItems = findFieldHierarchy(cls, "mItems");
+            if (fItems == null) {
+                for (Class<?> c = cls.getSuperclass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                    for (Field f : c.getDeclaredFields()) {
+                        if (!Modifier.isStatic(f.getModifiers()) && f.getType() == List.class) {
+                            f.setAccessible(true);
+                            fItems = f;
+                            break;
+                        }
+                    }
+                    if (fItems != null) break;
+                }
+            }
+
+            Field fP0aList = null;
+            Field fP0aF = null;
+            ArrayList<Field> p0aInts = new ArrayList<Field>();
+            for (Field f : p0aCls.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                f.setAccessible(true);
+                Class<?> ft = f.getType();
+                if (ft == List.class && fP0aList == null) fP0aList = f;
+                else if (ft == int.class) p0aInts.add(f);
+                else if (ft == boolean.class && fP0aF == null) fP0aF = f;
+            }
+            sortFieldsByName(p0aInts);
+
+            Method mPref = null;
+            try {
+                mPref = cls.getMethod("getPreferComponentValue", int.class);
+                mPref.setAccessible(true);
+            } catch (Throwable ignored) {
+                try {
+                    mPref = cls.getMethod("getComponentValue", int.class);
+                    mPref.setAccessible(true);
+                } catch (Throwable ignored2) {
+                }
+            }
+
+            fldCcvqA = sbas.get(0);
+            fldCcvqB = sbas.get(1);
+            fldCcvqCaps = fCaps;
+            fldCapsChars = fChars;
+            fldCcvqD = fD;
+            fldCcvqSubQ = subQ;
+            fldCcvqSubF = subF;
+            fldCcvqItems = fItems;
+            fldSubQItems = findFieldHierarchy(subQ.getType(), "mItems");
+            if (fldSubQItems == null) fldSubQItems = fItems;
+            fldSubFItems = findFieldHierarchy(subF.getType(), "mItems");
+            if (fldSubFItems == null) fldSubFItems = fItems;
+            cachedP0aCls = p0aCls;
+            fldP0aList = fP0aList;
+            if (p0aInts.size() >= 4) {
+                fldP0aB = p0aInts.get(0);
+                fldP0aC = p0aInts.get(1);
+                fldP0aD = p0aInts.get(2);
+                fldP0aE = p0aInts.get(3);
+            }
+            fldP0aF = fP0aF;
+            mSubQRebuild = mQ;
+            mSubFRebuild = mF;
+            mCcvqGetPrefVal = mPref;
+            cachedCcvqCls = cls;
+            Log.i(TAG, "Bound CCVQ " + cls.getName() + " subQ=" + subQ.getName() + "." + mQ.getName()
+                    + " subF=" + subF.getName() + "." + mF.getName()
+                    + " caps=" + (fCaps != null ? fCaps.getName() : "none"));
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static Field detectCdiValueField(List<?> items) {
+        for (Object it : items) {
+            if (it == null) continue;
+            for (Field f : it.getClass().getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType() != String.class) continue;
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(it);
+                    if ("6".equals(v) || "8".equals(v) || "5".equals(v)
+                            || "6,60".equals(v) || "6,24".equals(v) || "8,24".equals(v)) {
+                        return f;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Field detectCdiIsTextField(Class<?> itemCls) {
+        if (fldCdiIsText != null) return fldCdiIsText;
+        ArrayList<Field> lowerBools = new ArrayList<Field>();
+        for (Field f : itemCls.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers()) || f.getType() != boolean.class) continue;
+            String n = f.getName();
+            // Skip single uppercase base-26 overflow fields ('A'..'Z' on HOS4/UNIV come after 'z')
+            if (n.length() == 1 && n.charAt(0) >= 'A' && n.charAt(0) <= 'Z') continue;
+            f.setAccessible(true);
+            lowerBools.add(f);
+        }
+        sortFieldsByName(lowerBools);
+        // Canonical data/d boolean order: [0]=p/q (isShowText for SlideSwitchButton), [1]=r/s (disabled), [2]=s/t
+        if (!lowerBools.isEmpty()) {
+            fldCdiIsText = lowerBools.get(0);
+        }
+        return fldCdiIsText;
+    }
+
+    private static Object cloneCdiItem(Object tmpl, String newVal, String newLabel) {
+        try {
+            Class<?> cls = tmpl.getClass();
+            Object copy = newBlankInstance(cls);
+            if (copy == null) return null;
+            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                for (Field f : c.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    f.setAccessible(true);
+                    f.set(copy, f.get(tmpl));
+                }
+            }
+            fldCdiValue.set(copy, newVal);
+            for (Field f : cls.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType() != String.class || f.equals(fldCdiValue)) {
+                    continue;
+                }
+                f.setAccessible(true);
+                Object s = f.get(copy);
+                if (s instanceof String && (((String) s).contains("1080") || ((String) s).contains("4K"))) {
+                    f.set(copy, newLabel);
+                }
+            }
+            return copy;
+        } catch (Throwable t) {
+            Log.e(TAG, "cloneCdiItem error: " + newVal, t);
+            return null;
+        }
+    }
+
+    private static void polishSubQuality27kLabel(Object subQ) {
+        if (fldSubQItems == null) return;
+        try {
+            Object raw = fldSubQItems.get(subQ);
+            if (!(raw instanceof List)) return;
+            List<?> items = (List<?>) raw;
+            if (fldCdiValue == null) fldCdiValue = detectCdiValueField(items);
+            for (Object it : items) {
+                if (it == null) continue;
+                boolean is7 = (fldCdiValue != null && "7".equals(fldCdiValue.get(it)));
+                boolean hasShortLabel = false;
+                for (Field f : it.getClass().getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers()) || f.getType() != String.class) continue;
+                    f.setAccessible(true);
+                    Object v = f.get(it);
+                    if (v instanceof String) {
+                        String s = (String) v;
+                        if (is7 && (s.contains("2.8K") || s.contains("2.8k") || s.contains("2.7K"))) {
+                            s = s.replace("2.8K", "1440P").replace("2.8k", "1440P").replace("2.7K", "1440P");
+                            f.set(it, s);
+                        }
+                        if (!f.equals(fldCdiValue) && s.length() >= 2 && s.length() <= 6) {
+                            hasShortLabel = true;
+                        }
+                    }
+                }
+                // Bug #2A (Swipe-Down Top Menu SlideSwitchButton & TopAlertSlideSwitchButton):
+                // Render all SubQuality items uniformly as crisp native text ("720P | 1080P | 2.7K | 4K")
+                // instead of falling back to hardcoded "2.8K" vector glyphs.
+                if (hasShortLabel) {
+                    Field fTxt = detectCdiIsTextField(it.getClass());
+                    if (fTxt != null) {
+                        fTxt.setBoolean(it, true);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ==================== Native MiuiCam Vector Glyphs ("1440" Top Bar & "1440P" Expand) ====================
+    // Exact geometry extracted from MiuiCam's own ic_top_bar_quality_1080 (1, 0), 4k (4), and 1080p_top_mm (P).
+    private static void addNativeGlyph1(Path p, float dx, float sc) {
+        p.moveTo((7.017f + dx) * sc, 26.08f * sc);
+        p.lineTo((5.193f + dx) * sc, 26.08f * sc);
+        p.lineTo((5.193f + dx) * sc, 15.792f * sc);
+        p.lineTo((2.681f + dx) * sc, 17.104f * sc);
+        p.lineTo((2.681f + dx) * sc, 15.20f * sc);
+        p.lineTo((5.577f + dx) * sc, 13.712f * sc);
+        p.lineTo((7.017f + dx) * sc, 13.712f * sc);
+        p.close();
+    }
+
+    private static void addNativeGlyph4(Path p, float dx, float sc) {
+        p.moveTo((17.49f + dx) * sc, 21.792f * sc);
+        p.lineTo((19.01f + dx) * sc, 21.792f * sc);
+        p.lineTo((19.01f + dx) * sc, 23.472f * sc);
+        p.lineTo((17.49f + dx) * sc, 23.472f * sc);
+        p.lineTo((17.49f + dx) * sc, 26.08f * sc);
+        p.lineTo((15.667f + dx) * sc, 26.08f * sc);
+        p.lineTo((15.667f + dx) * sc, 23.472f * sc);
+        p.lineTo((10.146f + dx) * sc, 23.472f * sc);
+        p.lineTo((10.146f + dx) * sc, 22.208f * sc);
+        p.lineTo((14.915f + dx) * sc, 13.712f * sc);
+        p.lineTo((17.49f + dx) * sc, 13.712f * sc);
+        p.close();
+        p.moveTo((15.667f + dx) * sc, 15.728f * sc);
+        p.lineTo((12.274f + dx) * sc, 21.792f * sc);
+        p.lineTo((15.667f + dx) * sc, 21.792f * sc);
+        p.close();
+    }
+
+    private static void addNativeGlyph0(Path p, float dx, float sc) {
+        p.moveTo((32.896f + dx) * sc, 26.304f * sc);
+        p.cubicTo((30.176f + dx) * sc, 26.304f * sc, (28.624f + dx) * sc, 24.016f * sc, (28.624f + dx) * sc, 19.904f * sc);
+        p.cubicTo((28.624f + dx) * sc, 15.776f * sc, (30.176f + dx) * sc, 13.488f * sc, (32.896f + dx) * sc, 13.488f * sc);
+        p.cubicTo((35.616f + dx) * sc, 13.488f * sc, (37.168f + dx) * sc, 15.776f * sc, (37.168f + dx) * sc, 19.904f * sc);
+        p.cubicTo((37.168f + dx) * sc, 24.016f * sc, (35.616f + dx) * sc, 26.304f * sc, (32.896f + dx) * sc, 26.304f * sc);
+        p.close();
+        p.moveTo((32.896f + dx) * sc, 24.624f * sc);
+        p.cubicTo((34.416f + dx) * sc, 24.624f * sc, (35.312f + dx) * sc, 22.944f * sc, (35.312f + dx) * sc, 19.904f * sc);
+        p.cubicTo((35.312f + dx) * sc, 16.864f * sc, (34.416f + dx) * sc, 15.168f * sc, (32.896f + dx) * sc, 15.168f * sc);
+        p.cubicTo((31.376f + dx) * sc, 15.168f * sc, (30.48f + dx) * sc, 16.864f * sc, (30.48f + dx) * sc, 19.904f * sc);
+        p.cubicTo((30.48f + dx) * sc, 22.944f * sc, (31.376f + dx) * sc, 24.624f * sc, (32.896f + dx) * sc, 24.624f * sc);
+        p.close();
+    }
+
+    private static Bitmap getOrCreate1440Bitmap(Context ctx, boolean selectedGold) {
+        float d = ctx.getResources().getDisplayMetrics().density;
+        if (Math.abs(cached27kBmpDensity - d) >= 0.01f) {
+            cached1440WhiteBmp = null;
+            cached1440GoldBmp = null;
+            cached27kBmpDensity = d;
+        }
+        Bitmap cached = selectedGold ? cached1440GoldBmp : cached1440WhiteBmp;
+        if (cached != null && !cached.isRecycled()) return cached;
+
+        int sz = Math.max(40, Math.round(40.0f * d));
+        Bitmap bmp = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888);
+        Canvas cv = new Canvas(bmp);
+
+        Path path = new Path();
+        path.setFillType(Path.FillType.EVEN_ODD);
+        // Exact 40x40dp viewport (1:1 parity with native ic_top_bar_quality_1080, 720, 4k, fps_30/60)
+        float sc = sz / 40.0f;
+        addNativeGlyph1(path, -0.35f, sc);
+        addNativeGlyph4(path, -1.75f, sc);
+        addNativeGlyph4(path, 8.25f, sc);
+        addNativeGlyph0(path, 0.20f, sc);
+
+        Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        stroke.setStyle(Paint.Style.STROKE);
+        stroke.setStrokeWidth(1.2f * sc);
+        stroke.setStrokeJoin(Paint.Join.ROUND);
+        stroke.setColor(0x3D000000);
+        cv.drawPath(path, stroke);
+
+        Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        fill.setStyle(Paint.Style.FILL);
+        fill.setColor(selectedGold ? 0xFFFFCE16 : 0xFFFFFFFF);
+        cv.drawPath(path, fill);
+
+        if (selectedGold) cached1440GoldBmp = bmp;
+        else cached1440WhiteBmp = bmp;
+        return bmp;
+    }
+
+    private static boolean tryPolishVideoQualityUi(View v) {
+        String sname = v.getClass().getSimpleName();
+        if ("VideoQualityImageView".equals(sname)) {
+            polishTopBarVideoQualityView(v);
+            return true;
+        }
+        if ("LabelItemViewMM".equals(sname)) {
+            polishExpandLabelItemView(v);
+            return true;
+        }
+        return false;
+    }
+
+    private static void polishTopBarVideoQualityView(View v) {
+        try {
+            int mode = getCurrentMode();
+            boolean isVideoOrPro = (mode == 162 || mode == 180);
+            String qLabel = null;
+            String fpsLabel = null;
+            if (isVideoOrPro) {
+                String qVal = getActiveVideoQuality(mode);
+                qLabel = "1080P";
+                fpsLabel = "30";
+                if (qVal != null) {
+                    if (qVal.equals("7") || qVal.startsWith("7,")) qLabel = "1440P";
+                    else if (qVal.equals("8") || qVal.startsWith("8,")) qLabel = "4K";
+                    else if (qVal.equals("5") || qVal.startsWith("5,")) qLabel = "720P";
+                    else if (qVal.equals("3001") || qVal.startsWith("3001,")) qLabel = "8K";
+                    if (qVal.endsWith(",24")) fpsLabel = "24";
+                    else if (qVal.endsWith(",60")) fpsLabel = "60";
+                    else if (qVal.endsWith(",120")) fpsLabel = "120";
+                }
+            }
+
+            // Preserve full TalkBack accessibility on Top Bar quality & FPS buttons
+            Class<?> cls = v.getClass();
+            if (mVqSetStartDesc == null) {
+                try {
+                    mVqSetStartDesc = cls.getMethod("setStartImageContentDescription", String.class);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (mVqSetEndDesc == null) {
+                try {
+                    mVqSetEndDesc = cls.getMethod("setEndImageContentDescription", String.class);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (mVqSetStartDesc != null) {
+                mVqSetStartDesc.invoke(v, qLabel != null ? ("Video quality, " + qLabel) : "Video quality");
+            }
+            if (mVqSetEndDesc != null) {
+                mVqSetEndDesc.invoke(v, fpsLabel != null ? ("Frame rate, " + fpsLabel) : "Frame rate");
+            }
+
+            if (isVideoOrPro) {
+                hookTopBarExpandView(v);
+            }
+            if (!isVideoOrPro || !"1440P".equals(qLabel)) return;
+            if ("1".equals(getGlobalCamId()) || isProMacroLens(mode)
+                    || (mode == 180 && isProNonWideLens() && !isProUltraWideLens())
+                    || isVideoSuperEisOrMacro(mode)) return;
+
+            View startV = null;
+            if (fldVqStartView == null) {
+                fldVqStartView = findFieldHierarchy(cls, "mStartView");
+            }
+            if (fldVqStartView != null) {
+                Object sv = fldVqStartView.get(v);
+                if (sv instanceof View) startV = (View) sv;
+            }
+            if (startV == null && v instanceof ViewGroup && ((ViewGroup) v).getChildCount() > 0) {
+                startV = ((ViewGroup) v).getChildAt(0);
+            }
+            if (startV instanceof ImageView) {
+                Context ctx = v.getContext();
+                Bitmap bmp = getOrCreate1440Bitmap(ctx, false);
+                ((ImageView) startV).setImageDrawable(new BitmapDrawable(ctx.getResources(), bmp));
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "polishTopBarVideoQualityView error", t);
+        }
+    }
+
+    private static void hookTopBarExpandView(View anyTopView) {
+        try {
+            Context ctx = anyTopView.getContext();
+            if (cachedTopExpandViewId == 0) {
+                cachedTopExpandViewId = ctx.getResources().getIdentifier(
+                        "top_bar_expand_view", "id", ctx.getPackageName());
+            }
+            if (cachedTopExpandViewId == 0) return;
+            View ev = null;
+            Activity act = resolveClogActivity(ctx);
+            if (act != null && act.getWindow() != null) {
+                View decor = act.getWindow().getDecorView();
+                if (decor != null) ev = decor.findViewById(cachedTopExpandViewId);
+            }
+            if (ev == null) {
+                View root = anyTopView.getRootView();
+                if (root != null) ev = root.findViewById(cachedTopExpandViewId);
+            }
+            if (!(ev instanceof ViewGroup)) return;
+            ViewGroup vg = (ViewGroup) ev;
+            if (!TAG_TOP_EXPAND_HOOKED.equals(vg.getTag(cachedTopExpandViewId))) {
+                vg.setTag(cachedTopExpandViewId, TAG_TOP_EXPAND_HOOKED);
+                vg.setOnHierarchyChangeListener(new ZoomManager(ROLE_TOP_EXPAND_ITEM));
+            }
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View ch = vg.getChildAt(i);
+                if (ch instanceof ImageView) {
+                    polishTopBarExpandChild(ch);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isExpandChild28k(View ch) {
+        CharSequence cd = ch.getContentDescription();
+        if (cd != null) {
+            String s = cd.toString();
+            if (s.contains("2.8K") || s.contains("2.8k") || s.contains("2,8K")
+                    || s.contains("2.7K") || s.contains("1440")) {
+                return true;
+            }
+        }
+        // Fallback: check tag (ComponentDataItem with value == "7") or position between "1080" and "4K"
+        Object tag = ch.getTag();
+        if (tag != null) {
+            try {
+                for (Field f : tag.getClass().getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers()) || f.getType() != String.class) continue;
+                    f.setAccessible(true);
+                    Object v = f.get(tag);
+                    if ("7".equals(v)) return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (ch.getParent() instanceof ViewGroup) {
+            ViewGroup p = (ViewGroup) ch.getParent();
+            int idx = p.indexOfChild(ch);
+            if (idx > 0 && idx + 1 < p.getChildCount()) {
+                CharSequence prev = p.getChildAt(idx - 1).getContentDescription();
+                CharSequence next = p.getChildAt(idx + 1).getContentDescription();
+                if (prev != null && next != null
+                        && prev.toString().contains("1080")
+                        && next.toString().contains("4K")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void polishTopBarExpandChild(View ch) {
+        if (!(ch instanceof ImageView)) return;
+        try {
+            if (!isExpandChild28k(ch)) return;
+            ImageView iv = (ImageView) ch;
+            Context ctx = iv.getContext();
+            boolean hasTint = (iv.getColorFilter() != null || iv.getImageTintList() != null);
+            boolean sel = iv.isSelected();
+            if (!sel && !hasTint) {
+                // Check active video quality preference in case TopBarExpandView uses tint instead of isSelected()
+                String q = getActiveVideoQuality(getCurrentMode());
+                if (q != null && (q.equals("7") || q.startsWith("7,"))) {
+                    sel = true;
+                }
+            }
+            Bitmap bmp = getOrCreate1440Bitmap(ctx, sel && !hasTint);
+            iv.setImageDrawable(new BitmapDrawable(ctx.getResources(), bmp));
+            iv.setContentDescription(sel ? "1440, selected" : "1440");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void polishExpandLabelItemView(View v) {
+        applyExpand1440Drawable(v);
+        v.post(new ZoomManager(ROLE_EXPAND_POST, v, null, null, 0));
+    }
+
+    private static void applyExpand1440Drawable(View v) {
+        if (v == null) return;
+        try {
+            CharSequence cd = v.getContentDescription();
+            if (cd == null) return;
+            String s = cd.toString();
+            boolean is1440 = s.contains("1440") || s.contains("2.8K") || s.contains("2.8k") || s.contains("2.7K");
+            if (is1440) {
+                v.setContentDescription(v.isSelected() ? "1440, selected" : "1440");
+            } else {
+                if (v.isSelected() && !s.contains("selected")) {
+                    v.setContentDescription(s + ", selected");
+                }
+                return;
+            }
+
+            ImageView mainIv = null;
+            if (fldLabelMainIv == null) {
+                fldLabelMainIv = findFieldHierarchy(v.getClass(), "mMainImageView");
+            }
+            if (fldLabelMainIv != null) {
+                Object o = fldLabelMainIv.get(v);
+                if (o instanceof ImageView) mainIv = (ImageView) o;
+            }
+            if (mainIv == null && v instanceof ViewGroup) {
+                ViewGroup vg = (ViewGroup) v;
+                for (int i = 0; i < vg.getChildCount(); i++) {
+                    View ch = vg.getChildAt(i);
+                    if (ch instanceof ImageView && ch.getVisibility() == View.VISIBLE) {
+                        mainIv = (ImageView) ch;
+                        break;
+                    }
+                }
+            }
+            if (mainIv != null && mainIv.getVisibility() == View.VISIBLE) {
+                Context ctx = v.getContext();
+                boolean hasTint = (mainIv.getColorFilter() != null || mainIv.getImageTintList() != null);
+                Bitmap bmp = getOrCreate1440Bitmap(ctx, v.isSelected() && !hasTint);
+                mainIv.setImageDrawable(new BitmapDrawable(ctx.getResources(), bmp));
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "polishExpandLabelItemView error", t);
+        }
+    }
+
+    // ==================== Item #4: Pro Video C-Log Bitrate Floating Pill ====================
+    private static int getClogBitrate(int w, int h, boolean hevc) {
+        long pixels = (long) w * (long) h;
+        int tier = clogBitrateTier;
+        if (tier < 0 || tier > 2) tier = 1;
+        if (pixels > 2500000L) {
+            // 4K (3840x2160), Open Gate 3.3K (3280x2464), 2.7K (2560x1440)
+            if (hevc) {
+                return (tier == 0) ? 65000000 : (tier == 2 ? 100000000 : 85000000);
+            }
+            return (tier == 0) ? 75000000 : (tier == 2 ? 100000000 : 95000000);
+        } else if (pixels >= 1800000L) {
+            // 1080p (1920x1080)
+            if (hevc) {
+                return (tier == 0) ? 35000000 : (tier == 2 ? 55000000 : 45000000);
+            }
+            return (tier == 0) ? 45000000 : (tier == 2 ? 65000000 : 55000000);
+        }
+        // 720p fallback
+        if (hevc) {
+            return (tier == 0) ? 20000000 : (tier == 2 ? 35000000 : 28000000);
+        }
+        return (tier == 0) ? 26000000 : (tier == 2 ? 45000000 : 35000000);
+    }
+
+    private static int getActiveClogDisplayMbps() {
+        return getClogBitrateForTier(clogBitrateTier) / 1000000;
+    }
+
+    private static int getClogBitrateForTier(int tier) {
+        int saved = clogBitrateTier;
+        clogBitrateTier = tier;
+        int mode = getCurrentMode();
+        int w = 1920, h = 1080;
+        if (isOpenGateEffective(mode)) {
+            w = 3280; h = 2464;
+        } else {
+            String q = getActiveVideoQuality(mode);
+            if (q != null) {
+                if (q.equals("8") || q.startsWith("8,") || q.equals("3001") || q.startsWith("3001,")) {
+                    w = 3840; h = 2160;
+                } else if (q.equals("7") || q.startsWith("7,")) {
+                    w = 2560; h = 1440;
+                } else if (q.equals("5") || q.startsWith("5,")) {
+                    w = 1280; h = 720;
+                }
+            }
+        }
+        int br = getClogBitrate(w, h, sLastVideoHevc);
+        clogBitrateTier = saved;
+        return br;
+    }
+
+    private static boolean isCameraViewfinderActivity(Activity a) {
+        if (a == null || a.isFinishing() || a.isDestroyed()) return false;
+        String n = a.getClass().getName();
+        if (n.contains("Preference") || n.contains("Setting") || n.contains("Watermark")
+                || n.contains("Editor") || n.contains("Crop") || n.contains("Music")
+                || n.contains("Workspace") || n.contains("Comparison") || n.contains("Prompter")) {
+            return false;
+        }
+        return n.endsWith(".Camera") || n.endsWith("Camera");
+    }
+
+    private static void captureClogActivity(Context ctx) {
+        Context cur = ctx;
+        while (cur instanceof ContextWrapper) {
+            if (cur instanceof Activity) {
+                Activity a = (Activity) cur;
+                if (isCameraViewfinderActivity(a)) {
+                    sClogActivity = new WeakReference<Activity>(a);
+                }
+                break;
+            }
+            cur = ((ContextWrapper) cur).getBaseContext();
+        }
+        ensureClogLifecycleRegistered(ctx);
+    }
+
+    private static void ensureClogLifecycleRegistered(Context hint) {
+        if (sClogLifecycleRegistered) return;
+        Context app = resolveAppContext(hint);
+        if (!(app instanceof Application)) return;
+        try {
+            Class<?> cbCls = Application.ActivityLifecycleCallbacks.class;
+            Object proxy = Proxy.newProxyInstance(
+                    cbCls.getClassLoader(),
+                    new Class<?>[]{cbCls},
+                    new ZoomManager(ROLE_CLOG_PILL_LC));
+            ((Application) app).registerActivityLifecycleCallbacks(
+                    (Application.ActivityLifecycleCallbacks) proxy);
+            sClogLifecycleRegistered = true;
+        } catch (Throwable t) {
+            Log.w(TAG, "C-Log pill lifecycle register failed", t);
+        }
+    }
+
+    private static Object handleClogLifecycleCallback(String methodName, Object[] args) {
+        if (args != null && args.length >= 1 && args[0] instanceof Activity) {
+            Activity act = (Activity) args[0];
+            if ("onActivityResumed".equals(methodName)) {
+                if (isCameraViewfinderActivity(act)) {
+                    sClogActivity = new WeakReference<Activity>(act);
+                    syncClogPillAsync(act);
+                    if (sVideoTorchActive) {
+                        updateTorchPillVisibility(act, true);
+                    }
+                } else {
+                    Activity prev = (sClogActivity != null) ? sClogActivity.get() : null;
+                    if (prev != null) {
+                        sClogPillShown = false;
+                        updateClogPillVisibility(prev, false);
+                        hideTorchPillAndDisarm(prev);
+                    }
+                }
+            } else if ("onActivityPaused".equals(methodName)
+                    || "onActivityStopped".equals(methodName)
+                    || "onActivityDestroyed".equals(methodName)) {
+                if (isCameraViewfinderActivity(act)) {
+                    sClogPillShown = false;
+                    updateClogPillVisibility(act, false);
+                    hideTorchPillAndDisarm(act);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Activity resolveClogActivity(Context hint) {
+        captureClogActivity(hint);
+        Activity a = (sClogActivity != null) ? sClogActivity.get() : null;
+        if (isCameraViewfinderActivity(a)) return a;
+        Activity sa = (sSwitchAct != null) ? sSwitchAct.get() : null;
+        if (isCameraViewfinderActivity(sa)) {
+            sClogActivity = new WeakReference<Activity>(sa);
+            return sa;
+        }
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Object at = atCls.getMethod("currentActivityThread").invoke(null);
+            if (at != null) {
+                Field fActs = atCls.getDeclaredField("mActivities");
+                fActs.setAccessible(true);
+                Object mapObj = fActs.get(at);
+                if (mapObj instanceof Map) {
+                    for (Object rec : ((Map<?, ?>) mapObj).values()) {
+                        if (rec == null) continue;
+                        Field fPaused = rec.getClass().getDeclaredField("paused");
+                        fPaused.setAccessible(true);
+                        if (fPaused.getBoolean(rec)) continue;
+                        Field fAct = rec.getClass().getDeclaredField("activity");
+                        fAct.setAccessible(true);
+                        Object ao = fAct.get(rec);
+                        if (ao instanceof Activity) {
+                            Activity found = (Activity) ao;
+                            if (isCameraViewfinderActivity(found)) {
+                                sClogActivity = new WeakReference<Activity>(found);
+                                return found;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void syncClogPillAsync(Activity hintAct) {
+        ensureClogLifecycleRegistered(hintAct);
+        Runnable prev = sPendingClogSync;
+        if (prev != null) {
+            MAIN_HANDLER.removeCallbacks(prev);
+        }
+        ZoomManager task = new ZoomManager(ROLE_CLOG_PILL_SYNC, hintAct, null, null, 0);
+        sPendingClogSync = task;
+        MAIN_HANDLER.post(task);
+    }
+
+    private static void runClogPillSync(Activity hintAct) {
+        sPendingClogSync = null;
+        try {
+            ensureOpenGatePref(hintAct);
+            boolean show = isProVideoLogEnabled();
+            Activity act = isCameraViewfinderActivity(hintAct)
+                    ? hintAct : resolveClogActivity(null);
+            sClogPillShown = show;
+            if (act != null) {
+                updateClogPillVisibility(act, show);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "runClogPillSync error", t);
+        }
+    }
+
+    /** Shared vertical pill bar in Camera DecorView (aligned with @torch-ui-eng #98). */
+    private static LinearLayout ensurePillBar(Activity act) {
+        if (!isCameraViewfinderActivity(act)) return null;
+        Window w = act.getWindow();
+        if (w == null) return null;
+        View decor = w.getDecorView();
+        if (!(decor instanceof ViewGroup)) return null;
+        ViewGroup root = (ViewGroup) decor;
+
+        float d = act.getResources().getDisplayMetrics().density;
+        boolean landscape = (act.getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE);
+        int wantTop = Math.round((landscape ? 68f : 128f) * d);
+        int wantRight = Math.round((landscape ? 88f : 14f) * d);
+
+        View existing = root.findViewWithTag(TAG_PILL_BAR);
+        if (existing instanceof LinearLayout) {
+            LinearLayout bar = (LinearLayout) existing;
+            ViewGroup.LayoutParams raw = bar.getLayoutParams();
+            if (raw instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
+                if (lp.topMargin != wantTop || lp.rightMargin != wantRight) {
+                    lp.topMargin = wantTop;
+                    lp.rightMargin = wantRight;
+                    bar.setLayoutParams(lp);
+                }
+            }
+            return bar;
+        }
+        LinearLayout bar = new LinearLayout(act);
+        bar.setTag(TAG_PILL_BAR);
+        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setGravity(Gravity.END);
+        bar.setElevation(12f * d);
+        bar.setClickable(false);
+        bar.setFocusable(false);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END);
+        lp.topMargin = wantTop;
+        lp.rightMargin = wantRight;
+        root.addView(bar, lp);
+        return bar;
+    }
+
+    private static TextView ensureClogPill(Activity act) {
+        LinearLayout bar = ensurePillBar(act);
+        if (bar == null) return null;
+        View existing = bar.findViewWithTag(TAG_CLOG_PILL);
+        if (existing instanceof TextView) {
+            return (TextView) existing;
+        }
+        float d = act.getResources().getDisplayMetrics().density;
+        TextView pill = new TextView(act);
+        pill.setTag(TAG_CLOG_PILL);
+        pill.setGravity(Gravity.CENTER);
+        pill.setSingleLine(true);
+        pill.setTextColor(Color.WHITE);
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        pill.setTypeface(Typeface.DEFAULT_BOLD);
+        int hPad = Math.round(14f * d);
+        pill.setPadding(hPad, 0, hPad, 0);
+        pill.setMinWidth(Math.round(96f * d));
+        pill.setClickable(true);
+        pill.setFocusable(true);
+        pill.setFocusableInTouchMode(false);
+        pill.setOnClickListener(new ZoomManager(ROLE_CLOG_PILL_CLICK));
+        pill.setVisibility(View.GONE);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                Math.round(36f * d));
+        bar.addView(pill, 0, lp); // Child 0 (above garnet_torch_pill if present)
+        styleClogPill(pill, d);
+        return pill;
+    }
+
+    private static void styleClogPill(TextView pill, float d) {
+        int mbps = getActiveClogDisplayMbps();
+        int nextMbps = getClogBitrateForTier((clogBitrateTier + 1) % 3) / 1000000;
+        int strokeColor = (clogBitrateTier == 0) ? 0x44FFFFFF
+                : (clogBitrateTier == 2 ? 0xAAFFB300 : 0x66FFD54F);
+        pill.setText("LOG \u00B7 " + mbps + "M");
+        pill.setContentDescription("C-Log bitrate " + mbps + " megabits per second. Double tap for "
+                + nextMbps + " megabits per second.");
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0x99141414);
+        bg.setCornerRadius(18f * d);
+        bg.setStroke(Math.max(1, Math.round(1f * d)), strokeColor);
+        pill.setBackground(new RippleDrawable(ColorStateList.valueOf(0x44FFFFFF), bg, null));
+    }
+
+    private static void syncTorchPillGap(LinearLayout bar, float d, boolean clogVisible) {
+        View torchPill = bar.findViewWithTag(TAG_TORCH_PILL);
+        if (torchPill == null) return;
+        ViewGroup.LayoutParams rawLp = torchPill.getLayoutParams();
+        if (rawLp instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) rawLp;
+            int wantTop = clogVisible ? Math.round(8f * d) : 0;
+            if (lp.topMargin != wantTop) {
+                lp.topMargin = wantTop;
+                torchPill.setLayoutParams(lp);
+            }
+        }
+    }
+
+    private static void updateClogPillVisibility(Activity act, boolean visible) {
+        if (!isCameraViewfinderActivity(act)) return;
+        LinearLayout bar = ensurePillBar(act);
+        if (bar == null) return;
+        float d = act.getResources().getDisplayMetrics().density;
+        View existing = bar.findViewWithTag(TAG_CLOG_PILL);
+        if (!visible) {
+            if (existing != null) existing.setVisibility(View.GONE);
+            syncTorchPillGap(bar, d, false);
+            return;
+        }
+        TextView pill = ensureClogPill(act);
+        if (pill == null) return;
+        styleClogPill(pill, d);
+        pill.setVisibility(View.VISIBLE);
+        syncTorchPillGap(bar, d, true);
+        bar.bringToFront();
+    }
+
+    @Override
+    public void onChildViewAdded(View parent, View child) {
+        if (child instanceof ImageView) {
+            polishTopBarExpandChild(child);
+            child.post(new ZoomManager(ROLE_TOP_EXPAND_ITEM, child, null, null, 0));
+        }
+    }
+
+    @Override
+    public void onChildViewRemoved(View parent, View child) {
+    }
+
+    private static void handleClogPillClick(View v) {
+        if (v == null) return;
+        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        Context ctx = v.getContext();
+        ensureOpenGatePref(ctx);
+        clogBitrateTier = (clogBitrateTier + 1) % 3;
+        persistOpenGatePref(ctx);
+        int mbps = getActiveClogDisplayMbps();
+        if (v instanceof TextView) {
+            styleClogPill((TextView) v, ctx.getResources().getDisplayMetrics().density);
+        }
+        v.announceForAccessibility("C-Log bitrate " + mbps + " megabits per second");
+        Log.i(TAG, "C-Log bitrate pill tapped -> tier=" + clogBitrateTier + " (" + mbps + "M)");
+        scheduleClogTierReload(unwrapActivity(ctx));
+    }
+
+    private static void scheduleClogTierReload(Activity act) {
+        if (act == null && sClogActivity != null) act = sClogActivity.get();
+        if (!isCameraViewfinderActivity(act)) return;
+        if (sPendingClogReload != null) MAIN_HANDLER.removeCallbacks(sPendingClogReload);
+        Runnable task = new ZoomManager(ROLE_CLOG_RELOAD, act, null, null, 0);
+        sPendingClogReload = task;
+        MAIN_HANDLER.postDelayed(task, 250L);
+    }
+
+    private static boolean isActivityVideoRecording(Activity act) {
+        if (act == null) return false;
+        for (Class<?> c = act.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                try {
+                    f.setAccessible(true);
+                    Object mod = f.get(act);
+                    if (mod == null) continue;
+                    String cn = mod.getClass().getName();
+                    if (!cn.contains("Video") && !cn.contains("video")) continue;
+                    Object rt = getRuntimeInfo(mod);
+                    if (rt != null && ensureRuntimeFields(rt) && fldRtRecording.getBoolean(rt)) {
+                        return true;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void runClogTierReload(Activity act) {
+        sPendingClogReload = null;
+        try {
+            if (!isCameraViewfinderActivity(act)) return;
+            int mode = getCurrentMode();
+            if (mode != 180 || !isProVideoLogEnabled()) return;
+            if (isActivityVideoRecording(act)) {
+                Log.i(TAG, "C-Log tier reload deferred (recording active)");
+                return;
+            }
+            ClassLoader cl = act.getClass().getClassLoader();
+            Class<?> scCls = Class.forName(
+                    "com.android.camera.module.loader.base.StartControl", false, cl);
+            Method onModeSelected = findOnModeSelectedMethod(act.getClass(), scCls);
+            if (onModeSelected == null) return;
+            Object sc = scCls.getMethod("create", int.class).invoke(null, Integer.valueOf(mode));
+            sc = scCls.getMethod("setViewConfigType", int.class).invoke(sc, Integer.valueOf(1));
+            sc = scCls.getMethod("setResetType", int.class).invoke(sc, Integer.valueOf(8));
+            sc = scCls.getMethod("setNeedBlurAnimation", boolean.class).invoke(sc, Boolean.FALSE);
+            onModeSelected.invoke(act, sc);
+            Log.i(TAG, "C-Log tier reload triggered -> tier=" + clogBitrateTier
+                    + " (" + getActiveClogDisplayMbps() + "M)");
+        } catch (Throwable t) {
+            Log.e(TAG, "runClogTierReload error", t);
+        }
+    }
+
+    // ==================== Video Torch Floating Pill (Item #5) ====================
+
+    private static void ensureTorchPref(Context hint) {
+        if (sTorchPrefLoaded) return;
+        Context app = resolveAppContext(hint);
+        if (app == null) return;
+        try {
+            int saved = app.getSharedPreferences(OG_PREFS_NAME, Context.MODE_PRIVATE)
+                    .getInt(PREF_VIDEO_TORCH_MA, TORCH_MED_MA);
+            sVideoTorchMa = snapVideoTorchMa(saved);
+            sTorchPrefLoaded = true;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static int snapVideoTorchMa(int ma) {
+        if (ma < 100) return TORCH_LOW_MA;
+        if (ma < 165) return TORCH_MED_MA;
+        return TORCH_HIGH_MA;
+    }
+
+    private static void saveTorchPref(Context hint, int ma) {
+        sVideoTorchMa = snapVideoTorchMa(ma);
+        sTorchPrefLoaded = true;
+        Context app = resolveAppContext(hint);
+        if (app == null) return;
+        try {
+            app.getSharedPreferences(OG_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt(PREF_VIDEO_TORCH_MA, sVideoTorchMa)
+                    .apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isVideoTorchMode(int mode) {
+        return mode == 162 || mode == 180 || mode == 164
+                || mode == 169 || mode == 172 || mode == 183
+                || mode == 204 || mode == 209 || mode == 214;
+    }
+
+    private static void onCameraBuilderTorchCheck(CaptureRequest.Builder builder) {
+        if (builder == null) return;
+        int fmVal = -1;
+        try {
+            Integer fm = builder.get(CaptureRequest.FLASH_MODE);
+            if (fm != null) fmVal = fm.intValue();
+        } catch (Throwable ignored) {
+        }
+        ensureClogLifecycleRegistered(null);
+        Runnable prev = sPendingTorchSync;
+        if (prev != null) {
+            MAIN_HANDLER.removeCallbacks(prev);
+        }
+        ZoomManager task = new ZoomManager(ROLE_TORCH_SYNC, null, null, null, fmVal);
+        sPendingTorchSync = task;
+        MAIN_HANDLER.postDelayed(task, 25L);
+    }
+
+    private static void runTorchSync(int builderFlashMode) {
+        sPendingTorchSync = null;
+        try {
+            ensureTorchPref(null);
+            int curMode = getCurrentMode();
+            boolean isFront = "1".equals(getGlobalCamId());
+            boolean torchOn = false;
+            if (!isFront && isVideoTorchMode(curMode)) {
+                String cfgFlash = getConfigString("pref_camera_video_flashmode_key", "__NONE__");
+                if (cfgFlash != null && !"__NONE__".equals(cfgFlash) && !cfgFlash.isEmpty()) {
+                    torchOn = "2".equals(cfgFlash) || "torch".equalsIgnoreCase(cfgFlash);
+                } else {
+                    torchOn = (builderFlashMode == CaptureRequest.FLASH_MODE_TORCH);
+                }
+            }
+
+            Activity act = resolveClogActivity(null);
+            if (torchOn) {
+                boolean newlyOn = !sVideoTorchActive;
+                sVideoTorchActive = true;
+                if (act != null) {
+                    updateTorchPillVisibility(act, true);
+                }
+                if (newlyOn) {
+                    postTorchDaemonCmd("GTORCH1 VID_SET " + sVideoTorchMa + "\n");
+                }
+            } else if (sVideoTorchActive) {
+                hideTorchPillAndDisarm(act);
+            } else if (act != null) {
+                updateTorchPillVisibility(act, false);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "runTorchSync error", t);
+        }
+    }
+
+    private static void hideTorchPillAndDisarm(Activity act) {
+        Runnable prev = sPendingTorchSync;
+        if (prev != null) {
+            MAIN_HANDLER.removeCallbacks(prev);
+            sPendingTorchSync = null;
+        }
+        boolean wasActive = sVideoTorchActive;
+        sVideoTorchActive = false;
+        if (act != null) {
+            updateTorchPillVisibility(act, false);
+        }
+        if (wasActive) {
+            postTorchDaemonCmd("GTORCH1 VID_OFF\n");
+        }
+    }
+
+    private static TextView ensureTorchPill(Activity act) {
+        LinearLayout bar = ensurePillBar(act);
+        if (bar == null) return null;
+        View existing = bar.findViewWithTag(TAG_TORCH_PILL);
+        if (existing instanceof TextView) {
+            return (TextView) existing;
+        }
+        float d = act.getResources().getDisplayMetrics().density;
+        TextView pill = new TextView(act);
+        pill.setTag(TAG_TORCH_PILL);
+        pill.setGravity(Gravity.CENTER);
+        pill.setSingleLine(true);
+        pill.setTextColor(Color.WHITE);
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        pill.setTypeface(Typeface.DEFAULT_BOLD);
+        int hPad = Math.round(14f * d);
+        pill.setPadding(hPad, 0, hPad, 0);
+        pill.setMinWidth(Math.round(96f * d));
+        pill.setClickable(true);
+        pill.setFocusable(true);
+        pill.setFocusableInTouchMode(false);
+        pill.setOnClickListener(new ZoomManager(ROLE_TORCH_CLICK));
+        pill.setVisibility(View.GONE);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                Math.round(36f * d));
+        bar.addView(pill, lp);
+        styleTorchPill(pill, d);
+        return pill;
+    }
+
+    private static void styleTorchPill(TextView pill, float d) {
+        String label;
+        String desc;
+        int strokeColor;
+        if (sVideoTorchMa <= TORCH_LOW_MA) {
+            label = "Torch Low \u00B7 70mA";
+            desc = "Video torch intensity Low, 70 milliamps. Double tap for Medium 130 milliamps.";
+            strokeColor = 0x44FFFFFF;
+        } else if (sVideoTorchMa <= TORCH_MED_MA) {
+            label = "Torch Med \u00B7 130mA";
+            desc = "Video torch intensity Medium, 130 milliamps. Double tap for High 200 milliamps.";
+            strokeColor = 0x66FFD54F;
+        } else {
+            label = "Torch High \u00B7 200mA";
+            desc = "Video torch intensity High, 200 milliamps. Double tap for Low 70 milliamps.";
+            strokeColor = 0xAAFFB300;
+        }
+        pill.setText(label);
+        pill.setContentDescription(desc);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0x99141414);
+        bg.setCornerRadius(18f * d);
+        bg.setStroke(Math.max(1, Math.round(1f * d)), strokeColor);
+        pill.setBackground(new RippleDrawable(ColorStateList.valueOf(0x44FFFFFF), bg, null));
+    }
+
+    private static void updateTorchPillVisibility(Activity act, boolean visible) {
+        if (!isCameraViewfinderActivity(act)) return;
+        LinearLayout bar = ensurePillBar(act);
+        if (bar == null) return;
+        View existing = bar.findViewWithTag(TAG_TORCH_PILL);
+        if (!visible) {
+            if (existing != null) existing.setVisibility(View.GONE);
+            return;
+        }
+        TextView pill = ensureTorchPill(act);
+        if (pill == null) return;
+        float d = act.getResources().getDisplayMetrics().density;
+        styleTorchPill(pill, d);
+        View clogPill = bar.findViewWithTag(TAG_CLOG_PILL);
+        boolean clogVis = (clogPill != null && clogPill.getVisibility() == View.VISIBLE);
+        syncTorchPillGap(bar, d, clogVis);
+        pill.setVisibility(View.VISIBLE);
+        bar.bringToFront();
+    }
+
+    private static void handleTorchPillClick(View v) {
+        if (v == null) return;
+        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        Context ctx = v.getContext();
+        ensureTorchPref(ctx);
+        int next;
+        String tierName;
+        if (sVideoTorchMa <= TORCH_LOW_MA) {
+            next = TORCH_MED_MA;
+            tierName = "Medium";
+        } else if (sVideoTorchMa <= TORCH_MED_MA) {
+            next = TORCH_HIGH_MA;
+            tierName = "High";
+        } else {
+            next = TORCH_LOW_MA;
+            tierName = "Low";
+        }
+        saveTorchPref(ctx, next);
+        if (v instanceof TextView) {
+            styleTorchPill((TextView) v, ctx.getResources().getDisplayMetrics().density);
+        }
+        v.announceForAccessibility("Video torch " + tierName + ", " + next + " milliamps");
+        postTorchDaemonCmd("GTORCH1 VID_SET " + next + "\n");
+    }
+
+    private static void postTorchDaemonCmd(String cmd) {
+        synchronized (TORCH_IPC_LOCK) {
+            if (sTorchIpcHandler == null) {
+                HandlerThread ht = new HandlerThread("GarnetTorchIPC");
+                ht.start();
+                sTorchIpcHandler = new Handler(ht.getLooper());
+            }
+            sTorchIpcHandler.post(new ZoomManager(ROLE_TORCH_IPC, cmd, null, null, 0));
+        }
+    }
+
+    private static void sendTorchDaemonCmd(String cmd) {
+        if (cmd == null || cmd.isEmpty()) return;
+        Socket sock = null;
+        try {
+            sock = new Socket();
+            InetAddress lo = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+            sock.connect(new InetSocketAddress(lo, TORCH_DAEMON_PORT), 250);
+            sock.setSoTimeout(300);
+            OutputStream os = sock.getOutputStream();
+            os.write(cmd.getBytes(StandardCharsets.US_ASCII));
+            os.flush();
+            byte[] buf = new byte[96];
+            sock.getInputStream().read(buf);
+        } catch (Throwable t) {
+            Log.w(TAG, "garnet_torchd IPC failed: " + t.getClass().getSimpleName());
+        } finally {
+            if (sock != null) {
+                try {
+                    sock.close();
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
@@ -912,6 +2764,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             }
         }
         if (ctx == null || list == null || list.isEmpty()) return;
+        captureClogActivity(ctx);
         ensureOpenGatePref(ctx);
 
         Class<?> itemCls = list.get(0).getClass();
@@ -961,7 +2814,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             for (Object it : list) {
                 try {
                     int val = f.getInt(it);
-                    if (val == OG_CONFIG_ITEM_ID) return; // already injected
+                    if (val == OG_CONFIG_ITEM_ID || val == MODE_DUAL_VIDEO_ITEM_ID) return; // already injected
                     if (val == 251 || val == 225 || val == 194 || val == 214 || val == 206
                             || val == 217 || val == 218 || val == 260 || val == 175 || val == 193) {
                         hits++;
@@ -1032,6 +2885,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             String pkg = ctx.getPackageName();
             String[] names = {
                     "ic_top_bar_aspect_ratio_3_4",
+                    "ic_top_config_aspect_ratio_3_4",
                     "ic_config_extra_ratio_3_4",
                     "ic_config_3_4",
                     "ic_cinematic_aspect_ratio_off",
@@ -1055,12 +2909,63 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             }
         }
 
-        // Construct new TopConfigItem (Lq2/e;)
+        // Resolve Dual Video icon once (40dp monochrome vector on OOS16 / HOS4 / UNIV)
+        if (cachedDualIconRes == 0) {
+            Resources r = ctx.getResources();
+            String pkg = ctx.getPackageName();
+            String[] dualNames = {
+                    "ic_mode_dual_video_cv",
+                    "ic_dual_video_rechoose_mm"
+            };
+            for (String n : dualNames) {
+                int id = r.getIdentifier(n, "drawable", pkg);
+                if (id != 0) {
+                    cachedDualIconRes = id;
+                    Log.i(TAG, "DualVideo icon resolved: " + n + " = 0x" + Integer.toHexString(id));
+                    break;
+                }
+            }
+            if (cachedDualIconRes == 0 && cachedResIconFld != null) {
+                try {
+                    cachedDualIconRes = cachedResIconFld.getInt(sampleResObj);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        // Construct & inject [0] Open Gate (777, Rear Wide/UW only; hidden on Front/Macro/SuperEIS)
+        // and (on Video 162) Dual Video (780)
+        syncOpenGateProp();
+        boolean ogSupported = isOpenGateSupportedNow(mode);
         Object ogItem = null;
+        if (ogSupported) {
+            ogItem = buildExtraToggleItem(itemCls, sampleItem, cfgFld, gravFld, extraResFld, clickFld,
+                    OG_CONFIG_ITEM_ID, ROLE_OG_RES, ROLE_OG_CLICK);
+            if (ogItem != null) {
+                list.add(0, ogItem);
+            }
+        }
+        if (mode == 162) {
+            Object dualItem = buildExtraToggleItem(itemCls, sampleItem, cfgFld, gravFld, extraResFld, clickFld,
+                    MODE_DUAL_VIDEO_ITEM_ID, ROLE_DUAL_RES, ROLE_DUAL_CLICK);
+            if (dualItem != null) {
+                list.add((ogItem != null) ? 1 : 0, dualItem);
+            }
+        }
+        if (ogItem != null || mode == 162) {
+            Log.i(TAG, "Video extra buttons injected (mode=" + mode
+                    + " ogSup=" + ogSupported + " og=" + openGateEnabled
+                    + " dualShortcut=" + (mode == 162) + ")");
+        }
+    }
+
+    private static Object buildExtraToggleItem(Class<?> itemCls, Object sampleItem, Field cfgFld,
+            Field gravFld, Field extraResFld, Field clickFld, int itemId, int resRole, int clickRole) {
+        Object item = null;
         try {
             Constructor<?> ctor = itemCls.getDeclaredConstructor();
             ctor.setAccessible(true);
-            ogItem = ctor.newInstance();
+            item = ctor.newInstance();
         } catch (Throwable ignored) {
             try {
                 for (Class<?> inner : itemCls.getDeclaredClasses()) {
@@ -1071,49 +2976,47 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                         for (Method bm : inner.getDeclaredMethods()) {
                             if (bm.getParameterTypes().length == 0 && bm.getReturnType() == itemCls) {
                                 bm.setAccessible(true);
-                                ogItem = bm.invoke(b);
+                                item = bm.invoke(b);
                                 break;
                             }
                         }
-                        if (ogItem != null) break;
+                        if (item != null) break;
                     } catch (Throwable ignored2) {
                     }
                 }
             } catch (Throwable ignored3) {
             }
         }
-        if (ogItem == null) return;
-
+        if (item == null) return null;
         try {
             ClassLoader cl = itemCls.getClassLoader();
             Object resProxy = Proxy.newProxyInstance(
-                    cl, new Class<?>[]{extraResFld.getType()}, new ZoomManager(ROLE_OG_RES));
+                    cl, new Class<?>[]{extraResFld.getType()}, new ZoomManager(resRole));
             Object clickProxy = Proxy.newProxyInstance(
-                    cl, new Class<?>[]{View.OnClickListener.class}, new ZoomManager(ROLE_OG_CLICK));
-
+                    cl, new Class<?>[]{View.OnClickListener.class}, new ZoomManager(clickRole));
             for (Field f : itemCls.getDeclaredFields()) {
                 if (Modifier.isStatic(f.getModifiers())) continue;
                 f.setAccessible(true);
                 if (f.equals(cfgFld)) {
-                    f.setInt(ogItem, OG_CONFIG_ITEM_ID);
+                    f.setInt(item, itemId);
                 } else if (f.equals(gravFld)) {
-                    f.setInt(ogItem, f.getInt(sampleItem));
+                    f.setInt(item, f.getInt(sampleItem));
                 } else if (f.equals(extraResFld)) {
-                    f.set(ogItem, resProxy);
+                    f.set(item, resProxy);
                 } else if (f.equals(clickFld)) {
-                    f.set(ogItem, clickProxy);
+                    f.set(item, clickProxy);
                 } else if (f.getType() == boolean.class) {
-                    f.setBoolean(ogItem, true);
+                    f.setBoolean(item, true);
                 } else if (f.getType() == int.class) {
-                    f.setInt(ogItem, 0);
+                    f.setInt(item, 0);
                 } else {
-                    f.set(ogItem, null);
+                    f.set(item, null);
                 }
             }
-            list.add(0, ogItem);
-            Log.i(TAG, "OpenGate menu button injected (mode=" + mode + ", on=" + openGateEnabled + ")");
+            return item;
         } catch (Throwable t) {
-            Log.e(TAG, "injectOpenGateMenuItem build error", t);
+            Log.e(TAG, "buildExtraToggleItem error id=" + itemId, t);
+            return null;
         }
     }
 
@@ -1150,8 +3053,9 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                 bools.add(f);
             }
         }
-        // Sort fields by name without Comparator inner class (keep class_defs_size == 1)
+        // Sort fields by name without Comparator inner class (keep class_defs_size == 2)
         sortFieldsByName(ints);
+        sortFieldsByName(strs);
         sortFieldsByName(bools);
         // Fallback by canonical field order (a=icon, b=bg, c=textId, d=descId)
         if (iconF == null && ints.size() > 0) iconF = ints.get(0);
@@ -1225,7 +3129,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         }
     }
 
-    private static Object buildOpenGateResource() {
+    private static Object buildExtraToggleResource(String label, String contentDesc, boolean active, int iconRes) {
         try {
             Class<?> cls = cachedExtraResCls;
             if (cls == null) return null;
@@ -1247,74 +3151,222 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                     f.set(res, null);
                 }
             }
-            if (cachedResIconFld != null) cachedResIconFld.setInt(res, cachedOgIconRes);
+            if (cachedResIconFld != null) {
+                cachedResIconFld.setInt(res, (iconRes != 0) ? iconRes : cachedOgIconRes);
+            }
             if (cachedResBgFld != null) cachedResBgFld.setInt(res, 0);
             if (cachedResTextIdFld != null) cachedResTextIdFld.setInt(res, -1);
             if (cachedResDescIdFld != null) cachedResDescIdFld.setInt(res, -1);
             if (cachedResStrFlds != null) {
-                for (Field sf : cachedResStrFlds) {
-                    sf.set(res, "Open Gate");
+                if (cachedResStrFlds.length >= 2) {
+                    // Canonical ExtraResource (Lq2/a; / Lr2/a;): [0]=e (contentDescription), [1]=f (visible label)
+                    cachedResStrFlds[0].set(res, (contentDesc != null) ? contentDesc : label);
+                    cachedResStrFlds[1].set(res, label);
+                } else {
+                    for (Field sf : cachedResStrFlds) {
+                        sf.set(res, label);
+                    }
                 }
             }
             if (cachedResBoolFlds != null) {
                 // Canonical Lq2/a; booleans: [0]=g(isActivated), [1]=h(isEnable/showText), [2]=j(isDisable)
-                if (cachedResBoolFlds.length > 0) cachedResBoolFlds[0].setBoolean(res, openGateEnabled);
+                if (cachedResBoolFlds.length > 0) cachedResBoolFlds[0].setBoolean(res, active);
                 if (cachedResBoolFlds.length > 1) cachedResBoolFlds[1].setBoolean(res, true);
                 if (cachedResBoolFlds.length > 2) cachedResBoolFlds[2].setBoolean(res, false);
             }
             return res;
         } catch (Throwable t) {
-            Log.e(TAG, "buildOpenGateResource error", t);
+            Log.e(TAG, "buildExtraToggleResource error", t);
             return null;
         }
     }
 
-    private static void handleOpenGateClick(View v) {
+    private static void handleVideoToggleClick(View v, int itemId) {
         try {
+            if (itemId != OG_CONFIG_ITEM_ID) return;
             Context ctx = v.getContext();
-            openGateEnabled = !openGateEnabled;
-            openGateLoaded = true;
-            syncOpenGateProp();
-            Context app = resolveAppContext(ctx);
-            if (app != null) {
-                app.getSharedPreferences(OG_PREFS_NAME, Context.MODE_PRIVATE)
-                        .edit().putBoolean(OG_PREF_KEY, openGateEnabled).apply();
-            }
             int mode = getCurrentMode();
             if (mode != 162 && mode != 180) mode = 162;
-            Log.i(TAG, "OpenGate clicked -> " + openGateEnabled + " (mode=" + mode + ")");
 
-            // Unwrap Activity (com.android.camera.Camera) and reload module via StartControl
-            Activity act = null;
-            Context cur = ctx;
-            while (cur instanceof ContextWrapper) {
-                if (cur instanceof Activity) {
-                    act = (Activity) cur;
-                    break;
-                }
-                cur = ((ContextWrapper) cur).getBaseContext();
-            }
+            openGateEnabled = !openGateEnabled;
+            openGateLoaded = true;
+            lastQualityWhenOgOn = openGateEnabled ? getActiveVideoQuality(mode) : null;
+            syncOpenGateProp();
+            persistOpenGatePref(ctx);
+            Log.i(TAG, "OpenGate toggled -> og=" + openGateEnabled + " (mode=" + mode + ")");
+
+            Activity act = unwrapActivity(ctx);
             if (act == null) return;
 
             ClassLoader cl = act.getClass().getClassLoader();
             Class<?> scCls = Class.forName(
                     "com.android.camera.module.loader.base.StartControl", false, cl);
+            Method onModeSelected = findOnModeSelectedMethod(act.getClass(), scCls);
+            if (onModeSelected == null) return;
             Object sc = scCls.getMethod("create", int.class).invoke(null, Integer.valueOf(mode));
             sc = scCls.getMethod("setViewConfigType", int.class).invoke(sc, Integer.valueOf(2));
             sc = scCls.getMethod("setResetType", int.class).invoke(sc, Integer.valueOf(64));
             sc = scCls.getMethod("setNeedBlurAnimation", boolean.class).invoke(sc, Boolean.TRUE);
+            onModeSelected.invoke(act, sc);
+            Log.i(TAG, "VideoToggle triggered reload via " + act.getClass().getSimpleName() + "." + onModeSelected.getName());
+        } catch (Throwable t) {
+            Log.e(TAG, "handleVideoToggleClick error", t);
+        }
+    }
 
-            for (Method m : act.getClass().getMethods()) {
-                Class<?>[] pt = m.getParameterTypes();
-                if (pt.length == 1 && pt[0] == scCls && m.getReturnType() == void.class) {
-                    m.setAccessible(true);
-                    m.invoke(act, sc);
-                    Log.i(TAG, "OpenGate triggered reload via " + act.getClass().getSimpleName() + "." + m.getName());
-                    return;
+    private static Activity unwrapActivity(Context ctx) {
+        Context cur = ctx;
+        while (cur instanceof ContextWrapper) {
+            if (cur instanceof Activity) return (Activity) cur;
+            cur = ((ContextWrapper) cur).getBaseContext();
+        }
+        return (cur instanceof Activity) ? (Activity) cur : null;
+    }
+
+    private static Method findOnModeSelectedMethod(Class<?> actCls, Class<?> scCls) {
+        if (cachedOnModeSelected != null
+                && cachedOnModeSelected.getDeclaringClass().isAssignableFrom(actCls)) {
+            return cachedOnModeSelected;
+        }
+        for (Class<?> c = actCls; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Class<?> iface : c.getInterfaces()) {
+                for (Method im : iface.getMethods()) {
+                    Class<?>[] pt = im.getParameterTypes();
+                    if (pt.length == 1 && pt[0] == scCls && im.getReturnType() == void.class) {
+                        try {
+                            Method concrete = actCls.getMethod(im.getName(), scCls);
+                            concrete.setAccessible(true);
+                            cachedOnModeSelected = concrete;
+                            Log.i(TAG, "bound onModeSelected via " + iface.getName()
+                                    + " -> " + actCls.getSimpleName() + "." + concrete.getName());
+                            return concrete;
+                        } catch (Throwable ignored) {
+                            im.setAccessible(true);
+                            cachedOnModeSelected = im;
+                            return im;
+                        }
+                    }
                 }
             }
+        }
+        for (Method m : actCls.getMethods()) {
+            Class<?>[] pt = m.getParameterTypes();
+            if (pt.length == 1 && pt[0] == scCls && m.getReturnType() == void.class) {
+                m.setAccessible(true);
+                cachedOnModeSelected = m;
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static boolean setGlobalCurrentMode(int targetMode) {
+        try {
+            if (!ensureDataGlobal() || cachedDataGlobal == null) return false;
+            if (cachedGlobalEditor == null || cachedGlobalPutInt == null || cachedGlobalApply == null) {
+                Class<?> baseCls = null;
+                for (Class<?> c = cachedDataGlobal.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                    for (Method dm : c.getDeclaredMethods()) {
+                        if (Modifier.isStatic(dm.getModifiers())) continue;
+                        Class<?>[] pt = dm.getParameterTypes();
+                        Class<?> rt = dm.getReturnType();
+                        if (pt.length == 2 && rt == c
+                                && ((pt[0] == int.class && pt[1] == String.class)
+                                || (pt[0] == String.class && pt[1] == int.class))) {
+                            baseCls = c;
+                            dm.setAccessible(true);
+                            cachedGlobalPutInt = dm;
+                            cachedGlobalPutIntFirst = (pt[0] == int.class);
+                            break;
+                        }
+                    }
+                    if (baseCls != null) break;
+                }
+                if (baseCls == null) return false;
+
+                Method ed = null;
+                Method edFallback = null;
+                Method ap = null;
+                for (Method dm : baseCls.getDeclaredMethods()) {
+                    if (Modifier.isStatic(dm.getModifiers())) continue;
+                    Class<?>[] pt = dm.getParameterTypes();
+                    if (pt.length != 0) continue;
+                    Class<?> rt = dm.getReturnType();
+                    String mn = dm.getName();
+                    if (rt == void.class) {
+                        if (ap == null || "b".equals(mn)) {
+                            dm.setAccessible(true);
+                            ap = dm;
+                        }
+                    } else if (rt == baseCls) {
+                        if ("f".equals(mn)) {
+                            dm.setAccessible(true);
+                            ed = dm;
+                        } else if (!"c".equals(mn)) {
+                            if (edFallback == null || mn.compareTo(edFallback.getName()) > 0) {
+                                dm.setAccessible(true);
+                                edFallback = dm;
+                            }
+                        }
+                    }
+                }
+                cachedGlobalEditor = (ed != null) ? ed : edFallback;
+                cachedGlobalApply = ap;
+            }
+            if (cachedGlobalEditor == null || cachedGlobalPutInt == null || cachedGlobalApply == null) {
+                return false;
+            }
+            Object ed = cachedGlobalEditor.invoke(cachedDataGlobal);
+            if (ed == null) ed = cachedDataGlobal;
+            if (cachedGlobalPutIntFirst) {
+                cachedGlobalPutInt.invoke(ed, Integer.valueOf(targetMode), "pref_camera_mode_key_intent_0");
+            } else {
+                cachedGlobalPutInt.invoke(ed, "pref_camera_mode_key_intent_0", Integer.valueOf(targetMode));
+            }
+            cachedGlobalApply.invoke(ed);
+            return true;
         } catch (Throwable t) {
-            Log.e(TAG, "handleOpenGateClick error", t);
+            Log.e(TAG, "setGlobalCurrentMode(" + targetMode + ") error", t);
+            return false;
+        }
+    }
+
+    private static void handleDualVideoClick(View v) {
+        try {
+            Activity act = unwrapActivity(v.getContext());
+            if (act == null) return;
+            ClassLoader cl = act.getClass().getClassLoader();
+            Class<?> scCls = Class.forName(
+                    "com.android.camera.module.loader.base.StartControl", false, cl);
+            Method onModeSelected = findOnModeSelectedMethod(act.getClass(), scCls);
+            if (onModeSelected == null) return;
+            Object sc = scCls.getMethod("create", int.class).invoke(null, Integer.valueOf(TARGET_MODE_DUAL_VIDEO));
+            sc = scCls.getMethod("setResetType", int.class).invoke(sc, Integer.valueOf(8));
+            sc = scCls.getMethod("setNeedBlurAnimation", boolean.class).invoke(sc, Boolean.TRUE);
+            sc = scCls.getMethod("setViewConfigType", int.class).invoke(sc, Integer.valueOf(2));
+            if (!setGlobalCurrentMode(TARGET_MODE_DUAL_VIDEO)) return;
+            sClogPillShown = false;
+            updateClogPillVisibility(act, false);
+            hideTorchPillAndDisarm(act);
+            onModeSelected.invoke(act, sc);
+            Log.i(TAG, "DualVideo (204) launched via " + act.getClass().getSimpleName()
+                    + "." + onModeSelected.getName());
+        } catch (Throwable t) {
+            Log.e(TAG, "handleDualVideoClick error", t);
+        }
+    }
+
+    private static void setUrsFpsFields(Object urs, int origFps, int newFps) {
+        if (origFps < 20 || origFps > 240) return;
+        for (Field f : urs.getClass().getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers()) || f.getType() != int.class) continue;
+            try {
+                f.setAccessible(true);
+                if (f.getInt(urs) == origFps) {
+                    f.setInt(urs, newFps);
+                }
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -1340,32 +3392,66 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         try {
             CamcorderProfile p = (CamcorderProfile) profFld.get(userRecordSetting);
             if (p == null) return;
+            // Target 4: Always enforce AAC 320kbps 48kHz Stereo across video recording modes
+            p.audioBitRate = 320000;
+            p.audioSampleRate = 48000;
+            p.audioChannels = 2;
+
             int mode = getCurrentMode();
             boolean logOn = isProVideoLogEnabled();
             boolean hevc = (p.videoCodec == 5); // MediaRecorder.VideoEncoder.HEVC
-            if (openGateEnabled && (mode == 162 || mode == 180) && !"1".equals(getGlobalCamId())) {
+            sLastVideoHevc = hevc;
+            boolean isFront = "1".equals(getGlobalCamId());
+            boolean isProUw = (mode == 180 && isProUltraWideLens());
+            boolean isRearWideOrUw = !isFront && !isProMacroLens(mode)
+                    && !(mode == 180 && isProNonWideLens() && !isProUw);
+            int origFps = p.videoFrameRate;
+            String qVal = getActiveVideoQuality(mode);
+            boolean is27k = (qVal != null && (qVal.equals("7") || qVal.startsWith("7,")));
+
+            syncOpenGateProp();
+            if (isOpenGateEffective(mode)) {
                 // Native 8.08MP 4:3 Open Gate (30fps default, respects optional 24fps cinema mode)
                 int ogFps = (p.videoFrameRate == 24) ? 24 : 30;
                 p.videoFrameWidth = 3280;
                 p.videoFrameHeight = 2464;
                 p.videoFrameRate = ogFps;
-                p.videoBitRate = logOn ? (hevc ? 63000000 : 78000000) : (hevc ? 45000000 : 58000000);
+                p.videoBitRate = logOn ? getClogBitrate(3280, 2464, hevc) : (hevc ? 45000000 : 58000000);
                 if (rangeFld != null) {
                     rangeFld.set(userRecordSetting, Range.create(Integer.valueOf(ogFps), Integer.valueOf(ogFps)));
                 }
                 Log.i(TAG, "OpenGate 4:3 active (mode=" + mode + " log=" + logOn
                         + " 3280x2464@" + ogFps + "fps br=" + p.videoBitRate + ")");
+            } else if (is27k && (mode == 162 || mode == 180) && isRearWideOrUw
+                    && !isVideoSuperEisOrMacro(mode)) {
+                // Native 1440P (2560x1440): Wide 1x @ 24/30/60fps, UW 0.6x (IMX355) @ 24/30fps
+                int targetFps = 30;
+                if ("7,60".equals(qVal) && !isProUw) {
+                    targetFps = 60;
+                } else if ("7,24".equals(qVal)) {
+                    targetFps = 24;
+                }
+                p.videoFrameWidth = 2560;
+                p.videoFrameHeight = 1440;
+                p.videoFrameRate = targetFps;
+                if (logOn) {
+                    p.videoBitRate = getClogBitrate(2560, 1440, hevc);
+                } else {
+                    p.videoBitRate = (targetFps >= 50)
+                            ? (hevc ? 40000000 : 52000000)
+                            : (hevc ? 32000000 : 42000000);
+                }
+                setUrsFpsFields(userRecordSetting, origFps, targetFps);
+                if (rangeFld != null) {
+                    rangeFld.set(userRecordSetting, Range.create(Integer.valueOf(targetFps), Integer.valueOf(targetFps)));
+                }
+                Log.i(TAG, "Native 1440P active (mode=" + mode + " uw=" + isProUw + " log=" + logOn + " q=" + qVal
+                        + " 2560x1440@" + targetFps + "fps br=" + p.videoBitRate + ")");
             } else if (mode == 162 || mode == 180) {
-                // Smart bitrate split: daily SDR sweet-spot (-35-40% size) vs high-bitrate Canon Log
+                // Smart bitrate split: daily SDR untouched (v2.5.4) vs live C-Log pill tier
                 long pixels = (long) p.videoFrameWidth * (long) p.videoFrameHeight;
                 if (logOn) {
-                    if (pixels >= 7000000L) {
-                        p.videoBitRate = hevc ? 63000000 : 78000000;
-                    } else if (pixels >= 1800000L) {
-                        p.videoBitRate = hevc ? 33000000 : 42000000;
-                    } else {
-                        p.videoBitRate = hevc ? 19000000 : 25000000;
-                    }
+                    p.videoBitRate = getClogBitrate(p.videoFrameWidth, p.videoFrameHeight, hevc);
                 } else {
                     if (pixels >= 7000000L) {
                         p.videoBitRate = hevc ? 45000000 : 58000000;
@@ -1384,6 +3470,9 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             }
             if (sizeFld != null) {
                 sizeFld.set(userRecordSetting, new Size(p.videoFrameWidth, p.videoFrameHeight));
+            }
+            if (logOn) {
+                syncClogPillAsync(null);
             }
         } catch (Throwable t) {
             Log.e(TAG, "applyOpenGateProfile error", t);
@@ -1868,6 +3957,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
     public static Object b(Object vm) {
         if (vm == null || !"VideoModule".equals(vm.getClass().getSimpleName())) return null;
         try {
+            captureClogActivity(getVmActivity(vm));
             int mode = readModuleIndex(vm);
             if (mode != 162) return null;
             Object rt = getRuntimeInfo(vm);

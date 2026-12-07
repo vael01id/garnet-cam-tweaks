@@ -12,6 +12,7 @@ fi
 PATCHER="$MODPATH/bin/arm64/garnet_patcher"
 [ -f "$PATCHER" ] || abort "! Missing patcher binary"
 chmod 0755 "$PATCHER"
+[ -f "$MODPATH/bin/arm64/garnet_gyrolog" ] && chmod 0755 "$MODPATH/bin/arm64/garnet_gyrolog"
 
 # Zero-overlay anti-bootloop design: NEVER create $MODPATH/system/ or $MODPATH/vendor/.
 # All patched files live in $MODPATH/patched_vendor/ and $MODPATH/apk/ and are bind-mounted
@@ -24,7 +25,7 @@ mkdir -p "$MODPATH/apk/empty_oat"
 
 LOG="$MODPATH/patch.log"
 : > "$LOG"
-echo "=== Garnet Cam Tweaks v2.5.4 install ($(date 2>/dev/null || true)) ===" >> "$LOG"
+echo "=== Garnet Cam Tweaks v3.0.0 install ($(date 2>/dev/null || true)) ===" >> "$LOG"
 echo "ROM: $(getprop ro.build.fingerprint)" >> "$LOG"
 
 file_stamp() {
@@ -68,6 +69,8 @@ else
       "$PATCHER" patch-tuned "$KIND" "$SRC" "$DST" >> "$LOG" 2>&1
     elif [ "$MODE" = "sensormod" ]; then
       "$PATCHER" patch-sensormod "$KIND" "$SRC" "$DST" >> "$LOG" 2>&1
+    elif [ "$MODE" = "mprof" ]; then
+      "$PATCHER" patch-media-profiles "$SRC" "$DST" >> "$LOG" 2>&1
     else
       "$PATCHER" patch-hal "$KIND" "$SRC" "$DST" >> "$LOG" 2>&1
     fi
@@ -87,10 +90,14 @@ else
   patch_vendor_file hal       feature2_generic /vendor/lib64/com.qti.feature2.generic.so                              "$MODPATH/patched_vendor/lib64/com.qti.feature2.generic.so"
   patch_vendor_file hal       ov64b_drv        /vendor/lib64/camera/com.qti.sensor.garnet_aac_ov64b40_wide_i.so       "$MODPATH/patched_vendor/lib64/camera/com.qti.sensor.garnet_aac_ov64b40_wide_i.so"
   patch_vendor_file hal       imx355_drv       /vendor/lib64/camera/com.qti.sensor.garnet_ofilm_imx355_ultra_ii.so    "$MODPATH/patched_vendor/lib64/camera/com.qti.sensor.garnet_ofilm_imx355_ultra_ii.so"
+  patch_vendor_file hal       imx355_drv       /vendor/lib64/camera/com.qti.sensor.garnet_sunny_imx355_ultra_i.so     "$MODPATH/patched_vendor/lib64/camera/com.qti.sensor.garnet_sunny_imx355_ultra_i.so"
   patch_vendor_file sensormod ov64b            /vendor/lib64/camera/com.qti.sensormodule.garnet_aac_ov64b40_wide_i.bin "$MODPATH/patched_vendor/lib64/camera/com.qti.sensormodule.garnet_aac_ov64b40_wide_i.bin"
   patch_vendor_file sensormod imx355           /vendor/lib64/camera/com.qti.sensormodule.garnet_ofilm_imx355_ultra_ii.bin "$MODPATH/patched_vendor/lib64/camera/com.qti.sensormodule.garnet_ofilm_imx355_ultra_ii.bin"
+  patch_vendor_file sensormod imx355           /vendor/lib64/camera/com.qti.sensormodule.garnet_sunny_imx355_ultra_i.bin "$MODPATH/patched_vendor/lib64/camera/com.qti.sensormodule.garnet_sunny_imx355_ultra_i.bin"
   patch_vendor_file tuned     wide             /vendor/lib64/camera/com.qti.tuned.garnet_aac_ov64b40_wide_i.bin       "$MODPATH/patched_vendor/lib64/camera/com.qti.tuned.garnet_aac_ov64b40_wide_i.bin"
   patch_vendor_file tuned     ultra            /vendor/lib64/camera/com.qti.tuned.garnet_ofilm_imx355_ultra_global_ii.bin "$MODPATH/patched_vendor/lib64/camera/com.qti.tuned.garnet_ofilm_imx355_ultra_global_ii.bin"
+  patch_vendor_file mprof     media_profiles   /vendor/etc/media_profiles_parrot_v0.xml                                "$MODPATH/patched_vendor/etc/media_profiles_parrot_v0.xml"
+  patch_vendor_file mprof     media_profiles   /vendor/etc/media_profiles_V1_0.xml                                     "$MODPATH/patched_vendor/etc/media_profiles_V1_0.xml"
 fi
 
 APK_PATCH_CMD="patch-apk"
@@ -122,6 +129,8 @@ fi
 ui_print "- Setting permissions..."
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/bin/arm64/garnet_patcher" 0 0 0755
+[ -f "$MODPATH/bin/arm64/garnet_gyrolog" ] && set_perm "$MODPATH/bin/arm64/garnet_gyrolog" 0 0 0755
+[ -f "$MODPATH/bin/arm64/garnet_torchd" ] && set_perm "$MODPATH/bin/arm64/garnet_torchd" 0 0 0755
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755
 

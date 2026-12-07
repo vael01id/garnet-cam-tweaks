@@ -157,7 +157,7 @@ void     sha1_calc(const uint8_t *data, size_t len, uint8_t out[20]);
 #define DEX_DYNAMIC_COMMON_IDX 26u
 #define DEX_DYNAMIC_COMMON_CNT 2u
 #define DEX_A0_TRAMPOLINE_OFF  1435u
-#define NCAMX_KEYS             21
+#define NCAMX_KEYS             27
 
 extern const uint8_t     RULE_BLOB[1831];
 extern const PatRule     CAMQCOM_RULES[1];
@@ -193,6 +193,14 @@ extern const uint8_t CHI_IPA2_60FPS_REP[16];
 extern const uint8_t CHI_IPA_45C_20FPS_CTX[24];
 extern const uint8_t CHI_IPA_45C_30FPS_REP[16];
 extern const uint8_t CHI_MODE0_CTX[32];
+extern const uint8_t CAMQCOM_T6_ISO_CTX[28];
+extern const uint8_t CAMQCOM_T6_EXP_CTX[28];
+extern const uint8_t CAMQCOM_T6_DUR_CTX[28];
+extern const uint8_t CAMQCOM_T9_CAP920_CTX[28];
+extern const uint8_t CHI_ISZ_VIDEO_OFF_CTX[28];
+extern const uint8_t IMX355_LSHIFT_CTX[32];
+extern const uint8_t CAMQCOM_LTM151_CLOG_CTX[36];
+extern const uint8_t CAMQCOM_GTM121_CLOG_CTX[40];
 
 /* ---- ELF64 / AArch64 helpers (elf_arm64.c) ---- */
 int      validate_elf64_aarch64(const uint8_t *buf, size_t sz);
@@ -302,7 +310,20 @@ int apply_front_60fps_patch(uint8_t *dex, size_t dlen);
 
 int apply_video_flip_patches(uint8_t *dex, size_t dlen, int *out_zm_hooked);
 int apply_raw_log_patches(uint8_t *dex, size_t dlen, int *out_zlog_hooked);
+int apply_flash_torch_hook(uint8_t *dex, size_t dlen, int *out_zm_hooked);
 int apply_opengate_patches(uint8_t *dex, size_t dlen, int *out_zm_hooked);
+
+typedef struct {
+    char cls[160];
+    char mth[32];
+    int  found;
+} FrontSlowTarget;
+
+int  apply_video_format_hook(uint8_t *dex, size_t dlen, int *out_zm_hooked);
+int  apply_27k_quality_patches(uint8_t *dex, size_t dlen, int *out_zm_hooked);
+void find_front_slowmo_target(const uint8_t *dex, size_t dlen, FrontSlowTarget *tgt);
+int  apply_front_slowmo_120_patch(uint8_t *dex, size_t dlen, const FrontSlowTarget *tgt);
+int  apply_audio_source_hook(uint8_t *dex, size_t dlen, int *out_zm_hooked);
 
 int apply_dex_meth_rules(uint8_t *dex, size_t dlen);
 int apply_sat_uw_ldc_bypass(uint8_t *dex, size_t dlen);
@@ -312,12 +333,23 @@ int apply_liveshot_nullpath_fix(uint8_t *dex, size_t dlen);
 int apply_liveshot_oos_tag_hook(uint8_t *dex, size_t dlen, int *out_hooked);
 int apply_dex_dynamic(uint8_t *dex, size_t dlen, int *out_sat_anchors, int *out_smoother_hooked);
 int apply_aosp_uv_swap_hook(uint8_t *dex, size_t dlen, int *hooked);
+int apply_pro_raw_lens_bypass(uint8_t *dex, size_t dlen);
+
+#define FLAGSHIP_MAX_SLOTS 5
+#define FLAGSHIP_MAX_NAME  24
+typedef struct {
+    char    name[FLAGSHIP_MAX_SLOTS][FLAGSHIP_MAX_NAME];
+    uint8_t len[FLAGSHIP_MAX_SLOTS];
+} FlagshipAnchors;
+void collect_flagship_anchors(const uint8_t *dex, size_t dlen, FlagshipAnchors *fa);
+int  apply_flagship_patches(uint8_t *dex, size_t dlen, const FlagshipAnchors *fa);
 
 /* ---- Top-level CLI commands (camx.c, hal.c, tuned.c, apk.c) ---- */
 int cmd_patch_camx(const char *src, const char *dst);
 int cmd_patch_hal(const char *kind, const char *src, const char *dst);
 int cmd_patch_tuned(const char *kind, const char *src, const char *dst);
 int cmd_patch_sensormod(const char *kind, const char *src, const char *dst);
+int cmd_patch_media_profiles(const char *in_path, const char *out_path);
 int cmd_patch_apk(const char *src, const char *dst, int aosp_uv);
 
 #endif /* GARNET_PATCHER_H */

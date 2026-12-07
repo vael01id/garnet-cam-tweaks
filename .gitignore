@@ -1,5 +1,6 @@
 # Ignore large compiled binaries & local dumps (distributed via GitHub Releases)
 *.apk
+!module/app/GarnetTorchTile.apk
 *.zip
 *.so
 *.bin
@@ -11,6 +12,7 @@ diag/
 out/
 dist/
 build/
+scripts/torch/_apk_build/
 __pycache__/
 *.pyc
 .DS_Store

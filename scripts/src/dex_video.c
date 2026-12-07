@@ -336,7 +336,8 @@ int apply_fhd60_zoom_buttons_patch(uint8_t *dex, size_t dlen) {
     return edits;
 }
 
-/* Disable 0.6x UltraWide in FHD60 ("6,60") while keeping 1.0x/3.0x/5.0x/10.0x buttons. */
+/* Disable 0.6x UltraWide in 60fps modes ("6,60", "7,60") while keeping 0.6x active
+ * in 1080p 24/30fps AND 1440p 24/30fps (IMX355 native 3280x1848@30fps supports 2560x1440). */
 int apply_fhd60_disable_uw_patch(uint8_t *dex, size_t dlen) {
     DexView dv;
     if (!dex_parse_view(dex, dlen, &dv)) return 0;
@@ -344,10 +345,12 @@ int apply_fhd60_disable_uw_patch(uint8_t *dex, size_t dlen) {
     uint32_t sid_ratios = dex_find_str_id(dex, dlen, &dv,
                             "getSupportedBackZoomOuterValues(): supportedZoomRatios = ");
     uint32_t sid_660    = dex_find_str_id(dex, dlen, &dv, "6,60");
+    uint32_t sid_60     = dex_find_str_id(dex, dlen, &dv, "60");
     uint32_t sid_uw     = dex_find_str_id(dex, dlen, &dv, "Use ultra wide camera id");
     if (sid_ratios == 0xFFFFFFFFu || sid_660 == 0xFFFFFFFFu) return 0;
 
     uint32_t mid_str_eq = dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/String;", "equals", "ZL");
+    uint32_t mid_str_ew = dex_find_meth_id_shorty(dex, dlen, &dv, "Ljava/lang/String;", "endsWith", "ZL");
     if (mid_str_eq == 0xFFFFFFFFu) return 0;
 
     int edits = 0;
@@ -429,28 +432,40 @@ int apply_fhd60_disable_uw_patch(uint8_t *dex, size_t dlen) {
         }
         q += st;
     }
+    if (rd16(c_code - 16 + 4) < 2) wr16(c_code - 16 + 4, 2);
     if (v2sat_ret) {
         memset(c_code + v2sat_ret, 0, 6);
         edits++;
     }
-
-    if (rd16(c_code - 16 + 4) < 2) wr16(c_code - 16 + 4, 2);
-    memset(c_code + sget_off, 0, c_clen - sget_off);
-    memcpy(c_code + sget_off, b0_code, 32);
-    c_code[sget_off + 9]  = 0x02;
-    c_code[sget_off + 16] = 0x20;
-    c_code[sget_off + 28] = 0x30;
-    c_code[sget_off + 31] = 0x00;
-    size_t w = sget_off + 32;
-    if (sid_660 < 0x10000u) {
-        c_code[w] = 0x1a; c_code[w + 1] = 0x02; wr16(c_code + w + 2, (uint16_t)sid_660); w += 4;
+    size_t write_off = sget_off;
+    memset(c_code + write_off, 0, c_clen - write_off);
+    memcpy(c_code + write_off, b0_code, 32);
+    c_code[write_off + 9]  = 0x02;
+    c_code[write_off + 16] = 0x20;
+    c_code[write_off + 28] = 0x30;
+    c_code[write_off + 31] = 0x00;
+    size_t w = write_off + 32;
+    if (sid_60 < 0x10000u && mid_str_ew < 0x10000u &&
+        c_clen - write_off >= 50 && c_code[10] == 0x0f && c_code[11] == 0x01) {
+        /* NPE-safe v0 != null && v0.endsWith("60") (50B total): disables UW only at 60fps */
+        int16_t rel_ret0 = (int16_t)(5 - (int32_t)(w / 2));
+        c_code[w] = 0x38; c_code[w + 1] = 0x00; wr16(c_code + w + 2, (uint16_t)rel_ret0); w += 4;
+        c_code[w] = 0x1a; c_code[w + 1] = 0x02; wr16(c_code + w + 2, (uint16_t)sid_60); w += 4;
+        c_code[w] = 0x6e; c_code[w + 1] = 0x20; wr16(c_code + w + 2, (uint16_t)mid_str_ew);
+        c_code[w + 4] = 0x20; c_code[w + 5] = 0x00;
+        c_code[w + 6] = 0x0a; c_code[w + 7] = 0x00;
+        c_code[w + 8] = 0x0f; c_code[w + 9] = 0x00;
     } else {
-        c_code[w] = 0x1b; c_code[w + 1] = 0x02; wr32(c_code + w + 2, sid_660); w += 6;
+        if (sid_660 < 0x10000u) {
+            c_code[w] = 0x1a; c_code[w + 1] = 0x02; wr16(c_code + w + 2, (uint16_t)sid_660); w += 4;
+        } else {
+            c_code[w] = 0x1b; c_code[w + 1] = 0x02; wr32(c_code + w + 2, sid_660); w += 6;
+        }
+        c_code[w] = 0x6e; c_code[w + 1] = 0x20; wr16(c_code + w + 2, (uint16_t)mid_str_eq);
+        c_code[w + 4] = 0x02; c_code[w + 5] = 0x00;
+        c_code[w + 6] = 0x0a; c_code[w + 7] = 0x00;
+        c_code[w + 8] = 0x0f; c_code[w + 9] = 0x00;
     }
-    c_code[w] = 0x6e; c_code[w + 1] = 0x20; wr16(c_code + w + 2, (uint16_t)mid_str_eq);
-    c_code[w + 4] = 0x02; c_code[w + 5] = 0x00;
-    c_code[w + 6] = 0x0a; c_code[w + 7] = 0x00;
-    c_code[w + 8] = 0x0f; c_code[w + 9] = 0x00;
     edits++;
 
     if (uw_cdef_idx != 0xFFFFFFFFu && mid_c < 0x10000u) {

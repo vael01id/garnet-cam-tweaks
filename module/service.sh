@@ -12,7 +12,7 @@ while [ "$(getprop sys.boot_completed)" != "1" ]; do
 done
 sleep 3
 
-echo "=== Garnet Cam Tweaks v2.5.4 post-boot ($(date 2>/dev/null || true)) ===" >> "$LOG"
+echo "=== Garnet Cam Tweaks v3.0.0 post-boot ($(date 2>/dev/null || true)) ===" >> "$LOG"
 chmod 0755 "$PATCHER" 2>/dev/null || true
 
 RESETPROP="$(command -v resetprop 2>/dev/null || true)"
@@ -96,6 +96,8 @@ apply_vendor_file() {
       "$PATCHER" patch-tuned "$KIND" "$DST" "${SRC}.tmp" >> "$LOG" 2>&1
     elif [ "$MODE" = "sensormod" ]; then
       "$PATCHER" patch-sensormod "$KIND" "$DST" "${SRC}.tmp" >> "$LOG" 2>&1
+    elif [ "$MODE" = "mprof" ]; then
+      "$PATCHER" patch-media-profiles "$DST" "${SRC}.tmp" >> "$LOG" 2>&1
     else
       "$PATCHER" patch-hal "$KIND" "$DST" "${SRC}.tmp" >> "$LOG" 2>&1
     fi
@@ -131,10 +133,14 @@ apply_vendor_file hal mcreprocrt       lib64/com.qti.feature2.mcreprocrt.so
 apply_vendor_file hal feature2_generic lib64/com.qti.feature2.generic.so
 apply_vendor_file hal ov64b_drv        lib64/camera/com.qti.sensor.garnet_aac_ov64b40_wide_i.so
 apply_vendor_file hal imx355_drv       lib64/camera/com.qti.sensor.garnet_ofilm_imx355_ultra_ii.so
+apply_vendor_file hal imx355_drv       lib64/camera/com.qti.sensor.garnet_sunny_imx355_ultra_i.so
 apply_vendor_file sensormod ov64b      lib64/camera/com.qti.sensormodule.garnet_aac_ov64b40_wide_i.bin
 apply_vendor_file sensormod imx355     lib64/camera/com.qti.sensormodule.garnet_ofilm_imx355_ultra_ii.bin
+apply_vendor_file sensormod imx355     lib64/camera/com.qti.sensormodule.garnet_sunny_imx355_ultra_i.bin
 apply_vendor_file tuned wide           lib64/camera/com.qti.tuned.garnet_aac_ov64b40_wide_i.bin
 apply_vendor_file tuned ultra          lib64/camera/com.qti.tuned.garnet_ofilm_imx355_ultra_global_ii.bin
+apply_vendor_file mprof mprof          etc/media_profiles_parrot_v0.xml
+apply_vendor_file mprof mprof          etc/media_profiles_V1_0.xml
 
 if [ "$NEED_RESTART" = "1" ]; then
   echo "[RESTART] Restarting camera provider & cameraserver..." >> "$LOG"
@@ -203,6 +209,37 @@ if [ -n "$CAM_APK" ] && [ -f "$CAM_APK" ] && ! is_mounted "$CAM_APK"; then
       am force-stop com.android.camera 2>/dev/null || true
     else
       echo "[ERR] bind-mount failed for $CAM_APK" >> "$LOG"
+    fi
+  fi
+fi
+
+# 4. Launch Hardware Gyroflow 200Hz Sidecar Logger (0% CPU idle via inotify)
+GYROLOG="$MODDIR/bin/arm64/garnet_gyrolog"
+if [ -x "$GYROLOG" ] || [ -f "$GYROLOG" ]; then
+  chmod 0755 "$GYROLOG" 2>/dev/null || true
+  "$GYROLOG" >/dev/null 2>&1 &
+  echo "[GYROLOG] started pid=$!" >> "$LOG"
+fi
+
+# 5. Launch Dual-LED Torch Root Daemon (0% CPU idle, 127.0.0.1:27419) & install QS Tile APK once
+TORCHD="$MODDIR/bin/arm64/garnet_torchd"
+if [ -x "$TORCHD" ] || [ -f "$TORCHD" ]; then
+  chmod 0755 "$TORCHD" 2>/dev/null || true
+  "$TORCHD" >/dev/null 2>&1 &
+  echo "[TORCHD] started pid=$!" >> "$LOG"
+fi
+
+TORCH_APK="$MODDIR/app/GarnetTorchTile.apk"
+if [ -f "$TORCH_APK" ]; then
+  TORCH_STAMP="$(file_stamp "$TORCH_APK")"
+  OLD_TORCH_STAMP="$(cat "$MODDIR/app/.installed_stamp" 2>/dev/null || true)"
+  if [ "$TORCH_STAMP" != "$OLD_TORCH_STAMP" ] || ! pm path com.garnet.torchtile >/dev/null 2>&1; then
+    APK_SZ="$(wc -c < "$TORCH_APK" 2>/dev/null || echo 0)"
+    if [ "$APK_SZ" -gt 0 ] && cat "$TORCH_APK" | pm install -r -S "$APK_SZ" >> "$LOG" 2>&1; then
+      printf '%s\n' "$TORCH_STAMP" > "$MODDIR/app/.installed_stamp"
+      echo "[TORCH_APK] installed com.garnet.torchtile ($APK_SZ B)" >> "$LOG"
+    else
+      echo "[ERR] failed to install GarnetTorchTile.apk" >> "$LOG"
     fi
   fi
 fi

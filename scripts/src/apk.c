@@ -160,10 +160,21 @@ int cmd_patch_apk(const char *src, const char *dst, int aosp_uv) {
     if ((size_t)cd_off + cd_sz > sz) { free_buf(buf, sz + 4096); return 1; }
     size_t cd_end = (size_t)cd_off + cd_sz;
 
+    /* Pass 1: Collect ProGuard-independent T11 flagship & T2 front slow-mo anchors across stored DEX */
+    FlagshipAnchors fa;
+    FrontSlowTarget fst;
+    memset(&fa, 0, sizeof(fa));
+    memset(&fst, 0, sizeof(fst));
+    ZipCdEntry ze;
+    for (size_t pos = cd_off; zip_next_cd_entry(buf, sz, cd_end, pos, &ze); pos = ze.next_pos) {
+        if (!ze.is_stored_dex) continue;
+        collect_flagship_anchors(buf + ze.doff, ze.csz, &fa);
+        if (!fst.found) find_front_slowmo_target(buf + ze.doff, ze.csz, &fst);
+    }
+
     /* Tier 1: Exact OOS16/OS3 ported MiuiCamera full patch */
     int total_edits = 0, meth_edits = 0, dex_patched = 0;
     int max_dex_num = 1, has_smoother_dex = 0, smoother_hooked = 0;
-    ZipCdEntry ze;
     for (size_t pos = cd_off; zip_next_cd_entry(buf, sz, cd_end, pos, &ze); pos = ze.next_pos) {
         if (!ze.is_stored_dex) continue;
         int dnum = parse_classes_dex_num(ze.nm, ze.nlen);
@@ -187,6 +198,13 @@ int cmd_patch_apk(const char *src, const char *dst, int aosp_uv) {
         fz += apply_still_sr_disable_fix(dex, ze.csz);
         fz += apply_liveshot_nullpath_fix(dex, ze.csz);
         fz += apply_liveshot_oos_tag_hook(dex, ze.csz, &smoother_hooked);
+        fz += apply_pro_raw_lens_bypass(dex, ze.csz);
+        fz += apply_flagship_patches(dex, ze.csz, &fa);
+        fz += apply_video_format_hook(dex, ze.csz, &smoother_hooked);
+        fz += apply_27k_quality_patches(dex, ze.csz, &smoother_hooked);
+        fz += apply_front_slowmo_120_patch(dex, ze.csz, &fst);
+        fz += apply_audio_source_hook(dex, ze.csz, &smoother_hooked);
+        fz += apply_flash_torch_hook(dex, ze.csz, &smoother_hooked);
         int e = pe + me + se + oe + re + og + br + vf + zx + fz;
         if (find_bytes(dex, ze.csz, RULE_BLOB + DEX_A0_TRAMPOLINE_OFF, 20, 0) != (size_t)-1) {
             smoother_hooked = 1;
@@ -209,9 +227,16 @@ int cmd_patch_apk(const char *src, const char *dst, int aosp_uv) {
             if (!ze.is_stored_dex) continue;
             int e = apply_dex_dynamic(buf + ze.doff, ze.csz, &sat_anchors, &dyn_smoother);
             int ue = aosp_uv ? apply_aosp_uv_swap_hook(buf + ze.doff, ze.csz, &uv_hooked) : 0;
-            if (e + ue > 0) {
+            int fe = apply_pro_raw_lens_bypass(buf + ze.doff, ze.csz) +
+                     apply_flagship_patches(buf + ze.doff, ze.csz, &fa) +
+                     apply_video_format_hook(buf + ze.doff, ze.csz, &dyn_smoother) +
+                     apply_27k_quality_patches(buf + ze.doff, ze.csz, &dyn_smoother) +
+                     apply_front_slowmo_120_patch(buf + ze.doff, ze.csz, &fst) +
+                     apply_audio_source_hook(buf + ze.doff, ze.csz, &dyn_smoother) +
+                     apply_flash_torch_hook(buf + ze.doff, ze.csz, &dyn_smoother);
+            if (e + ue + fe > 0) {
                 dex_finalize_crc(buf, &ze);
-                dyn_edits += e + ue;
+                dyn_edits += e + ue + fe;
                 uv_edits += ue;
                 dyn_dex++;
             }

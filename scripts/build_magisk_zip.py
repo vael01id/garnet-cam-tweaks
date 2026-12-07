@@ -9,7 +9,7 @@ import os
 import zipfile
 
 TEXT_EXTS = (".sh", ".prop", ".rule", ".txt", ".xml")
-EXEC_NAMES = ("update-binary", "garnet_patcher")
+EXEC_NAMES = ("update-binary", "garnet_patcher", "garnet_gyrolog", "garnet_torchd")
 
 
 def main():

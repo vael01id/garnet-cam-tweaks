@@ -352,11 +352,69 @@ int apply_video_flip_patches(uint8_t *dex, size_t dlen, int *out_zm_hooked) {
     return edits;
 }
 
+/* T7a: ProGuard-independent Pro RAW lens-switch bypass (prevent RAW reset on UW/Macro switch). */
+int apply_pro_raw_lens_bypass(uint8_t *dex, size_t dlen) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+    uint32_t sid_dls = dex_find_str_id(dex, dlen, &dv, "onDualLensSwitch: currValue=");
+    if (sid_dls == 0xFFFFFFFFu) return 0;
+
+    int edits = 0;
+    DexMethodIter it;
+    DexMethod m;
+    dex_iter_init(&it, dex, dlen, &dv);
+    while (dex_iter_next(&it, &m)) {
+        if (m.clen < 60 || !dex_code_has_str(m.code, m.clen, sid_dls, 0)) continue;
+        uint8_t *c = m.code;
+        for (size_t q = 0; q + 30 <= m.clen; ) {
+            size_t st = dex_insn_step(c, m.clen, q);
+            if (!st) break;
+            if (st == 4 && c[q] == 0x38 && c[q + 2] == 0x0f && c[q + 3] == 0x00 &&
+                c[q + 4] == 0x71 && c[q + 5] == 0x00 && c[q + 10] == 0x0c &&
+                c[q + 12] == 0x6e && c[q + 13] == 0x20 && c[q + 18] == 0x0c &&
+                c[q + 20] == 0x1f && c[q + 24] == 0x6e && c[q + 25] == 0x30) {
+                uint16_t tid_j = rd16(c + q + 22);
+                uint16_t mid_k = rd16(c + q + 26);
+                if (mid_k < dv.meth_cnt &&
+                    (size_t)dv.meth_off + (size_t)mid_k * 8u + 8u <= dlen &&
+                    rd16(dex + dv.meth_off + (size_t)mid_k * 8u) == tid_j &&
+                    dex_meth_shorty_eq(dex, dlen, &dv, mid_k, "VIZ")) {
+                    c[q] = 0x28; c[q + 1] = 0x0f; c[q + 2] = 0x00; c[q + 3] = 0x00;
+                    edits++;
+                    break;
+                }
+            }
+            q += st;
+        }
+    }
+    return edits;
+}
+
 /* Unlock Pro Photo RAW (item 237) & 8-bit Video Log UI/gate + TonemapCurve ZoomManager hook. */
 int apply_raw_log_patches(uint8_t *dex, size_t dlen, int *out_zlog_hooked) {
     DexView dv;
     if (!dex_parse_view(dex, dlen, &dv)) return 0;
     uint32_t sid_raw = dex_find_str_id(dex, dlen, &dv, "onImageAvailable: raw shot:");
+    uint32_t sid_upraw = dex_find_str_id(dex, dlen, &dv, "isUltraPixelRawPhotographySupported size:");
+    uint32_t mid_upraw = 0xFFFFFFFFu;
+    int edits = 0;
+    if (sid_upraw != 0xFFFFFFFFu) {
+        DexMethodIter sit;
+        DexMethod sm;
+        dex_iter_init(&sit, dex, dlen, &dv);
+        while (dex_iter_next(&sit, &sm)) {
+            if (sm.tries == 0 && sm.regs >= 1 && sm.clen >= 40 &&
+                dex_meth_shorty_eq(dex, dlen, &dv, sm.midx, "ZLL") &&
+                dex_code_has_str(sm.code, sm.clen, sid_upraw, 0)) {
+                mid_upraw = sm.midx;
+                /* OV64B HAL has no maxResolution=false RAW_SENSOR 9248x6944 stream; force false. */
+                sm.code[0] = 0x12; sm.code[1] = 0x00; sm.code[2] = 0x0f; sm.code[3] = 0x00;
+                memset(sm.code + 4, 0, sm.clen - 4);
+                edits++;
+                break;
+            }
+        }
+    }
     uint32_t sid_p0  = dex_find_str_id(dex, dlen, &dv, "applyZoomRatio(): AnyCrop cameraId = ");
     uint32_t sid_p1  = dex_find_str_id(dex, dlen, &dv, "applyZoomRatio-R: cameraId: ");
     uint32_t sid_p2  = dex_find_str_id(dex, dlen, &dv, "applyZoomRatio(): cameraId = ");
@@ -366,7 +424,6 @@ int apply_raw_log_patches(uint8_t *dex, size_t dlen, int *out_zlog_hooked) {
     DexReflIds rf;
     int can_zlog = (sid_zm < 0x10000u && sid_ap < 0x10000u && dex_find_refl_ids(dex, dlen, &dv, &rf));
 
-    int edits = 0;
     DexMethodIter it;
     DexMethod m;
     dex_iter_init(&it, dex, dlen, &dv);
@@ -378,6 +435,16 @@ int apply_raw_log_patches(uint8_t *dex, size_t dlen, int *out_zlog_hooked) {
             memcmp(code + 20, "\x38\x00\x27\x00\x38\x02\x25\x00", 8) == 0 &&
             code[56] == 0x12 && code[57] == 0x31) {
             memset(code + 20, 0, 4);
+            edits++;
+        } else if (mid_upraw != 0xFFFFFFFFu && m.tries == 0 && clen >= 48 && clen <= 112 &&
+                   code[0] == 0x63 && code[4] == 0x62 && code[8] == 0x54 &&
+                   code[12] == 0x6e && code[18] == 0x0a && code[20] == 0x12 &&
+                   code[22] == 0x38 && code[23] == code[19] && code[clen - 2] == 0x0f &&
+                   (size_t)(11 + (int16_t)rd16(code + 24)) * 2u == clen - 2u &&
+                   dex_meth_shorty_eq(dex, dlen, &dv, m.midx, "ZL") &&
+                   dex_code_has_invoke(code, clen, mid_upraw, 0)) {
+            /* Enable 64MP<->RAW mutex (bypass DeviceCommon.isSupportRaw() false on Garnet). */
+            memset(code + 22, 0, 4);
             edits++;
         } else if (m.tries == 0 && clen == 138 && code[0] == 0x54 && code[1] == 0x50 &&
                    memcmp(code + 4, "\x39\x00\x3c\x00", 4) == 0 &&
@@ -686,4 +753,60 @@ int apply_opengate_patches(uint8_t *dex, size_t dlen, int *out_zm_hooked) {
         }
     }
     return edits;
+}
+
+/* Item #5: Hook MiCamera2.applyFlashMode() dead 54B Log.d slot -> ZoomManager.apply(builder). */
+int apply_flash_torch_hook(uint8_t *dex, size_t dlen, int *out_zm_hooked) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+
+    uint32_t sid_fm = dex_find_str_id(dex, dlen, &dv, "applyFlashMode: flashMode = ");
+    if (sid_fm == 0xFFFFFFFFu || sid_fm >= 0x10000u) return 0;
+
+    uint32_t sid_zm = dex_find_str_id(dex, dlen, &dv, "ZoomManager");
+    uint32_t sid_ap = dex_find_str_id(dex, dlen, &dv, "apply");
+    DexReflIds rf;
+    if (sid_zm >= 0x10000u || sid_ap >= 0x10000u || !dex_find_refl_ids(dex, dlen, &dv, &rf))
+        return 0;
+
+    DexMethodIter it;
+    DexMethod m;
+    dex_iter_init(&it, dex, dlen, &dv);
+    while (dex_iter_next(&it, &m)) {
+        uint8_t *code = m.code;
+        size_t clen = m.clen;
+        size_t pos = 0;
+        if (m.regs < 20 || m.ins != 3 || m.outs < 3 || clen < 1200) continue;
+        if (!dex_code_has_str(code, clen, sid_fm, &pos)) continue;
+        if (pos < 4 || code[pos] != 0x1a || code[pos - 4] != 0x22) continue;
+        if (code[4] != 0x08 || code[5] != 0x01 || rd16(code + 6) != (uint16_t)(m.regs - 2))
+            continue;
+
+        size_t b_start = pos - 4;
+        size_t b_end = b_start;
+        uint8_t prev_op = 0;
+        while (b_end < clen) {
+            if (prev_op == 0x71 && code[b_end] == 0x13 && b_end >= b_start + 52) break;
+            size_t st = dex_insn_step(code, clen, b_end);
+            if (!st) { b_end = clen; break; }
+            prev_op = code[b_end];
+            b_end += st;
+        }
+        if (b_end >= clen || b_end - b_start < 52 || b_end - b_start > 80) continue;
+        if (dex_branch_inside(code, clen, b_start, b_end)) continue;
+
+        uint8_t v_a = code[b_start + 1];
+        uint8_t v_b = code[pos + 1];
+        uint8_t v_c = 3;
+        if (v_a >= 16 || v_b >= 16 || v_a == v_b || v_a == v_c || v_b == v_c || v_a == 1 || v_b == 1)
+            continue;
+
+        size_t wn = write_zm_call1_3reg(code + b_start, 1, v_a, v_b, v_c,
+                                        (uint16_t)sid_zm, (uint16_t)sid_ap, &rf);
+        if (b_end > b_start + wn)
+            memset(code + b_start + wn, 0, b_end - b_start - wn);
+        if (out_zm_hooked) *out_zm_hooked = 1;
+        return 1;
+    }
+    return 0;
 }

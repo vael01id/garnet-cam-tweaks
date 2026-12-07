@@ -5,13 +5,14 @@
 
 static int main_c(int argc, char **argv) {
     if (argc < 4) {
-        xputs(2, "Usage: garnet_patcher <patch-camx|patch-hal|patch-tuned|patch-sensormod|patch-apk|patch-apk-aosp> ...\n");
+        xputs(2, "Usage: garnet_patcher <patch-camx|patch-hal|patch-tuned|patch-sensormod|patch-media-profiles|patch-apk|patch-apk-aosp> ...\n");
         return 2;
     }
     if (xstrcmp(argv[1], "patch-camx") == 0 && argc == 4)      return cmd_patch_camx(argv[2], argv[3]);
     if (xstrcmp(argv[1], "patch-hal") == 0 && argc == 5)       return cmd_patch_hal(argv[2], argv[3], argv[4]);
     if (xstrcmp(argv[1], "patch-tuned") == 0 && argc == 5)     return cmd_patch_tuned(argv[2], argv[3], argv[4]);
     if (xstrcmp(argv[1], "patch-sensormod") == 0 && argc == 5) return cmd_patch_sensormod(argv[2], argv[3], argv[4]);
+    if (xstrcmp(argv[1], "patch-media-profiles") == 0 && argc == 4) return cmd_patch_media_profiles(argv[2], argv[3]);
     if (xstrcmp(argv[1], "patch-apk") == 0 && argc == 4)       return cmd_patch_apk(argv[2], argv[3], 0);
     if ((xstrcmp(argv[1], "patch-apk-aosp") == 0 ||
          xstrcmp(argv[1], "patch-apk-direct") == 0) && argc == 4) return cmd_patch_apk(argv[2], argv[3], 1);

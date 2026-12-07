@@ -46,10 +46,11 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def verify_elf(readelf, bin_path):
-    r_out = subprocess.check_output([readelf, "-r", bin_path], text=True)
-    if "There are no relocations in this file." not in r_out:
-        raise SystemExit(f"ERR: non-zero relocations in {bin_path}:\n{r_out}")
+def verify_elf(readelf, bin_path, require_zero_relocs=True):
+    if require_zero_relocs:
+        r_out = subprocess.check_output([readelf, "-r", bin_path], text=True)
+        if "There are no relocations in this file." not in r_out:
+            raise SystemExit(f"ERR: non-zero relocations in {bin_path}:\n{r_out}")
 
     hl_out = subprocess.check_output([readelf, "-h", "-l", bin_path], text=True)
     if "Type:" not in hl_out or "DYN" not in hl_out or "AArch64" not in hl_out:
@@ -109,6 +110,40 @@ def main():
     bin_sz = os.path.getsize(bin_out)
     print(f"[OK] Built {os.path.relpath(bin_out, repo)} ({bin_sz:,d} B / {bin_sz/1024:.1f} KB, 0 relocs, p_align>=0x4000)")
     print(f"     SHA256: {sha256_file(bin_out)}", flush=True)
+
+    gyro_src = os.path.join(repo, "scripts", "gyrolog", "garnet_gyrolog.c")
+    if os.path.isfile(gyro_src):
+        gyro_out = os.path.join(repo, "module", "bin", "arm64", "garnet_gyrolog")
+        clang34 = os.path.join(ndk_bin, "aarch64-linux-android34-clang" + (".cmd" if os.name == "nt" else ""))
+        subprocess.check_call([
+            clang34, "-Oz", "-flto", "-Wall", "-Wextra", "-Werror",
+            "-fPIE", "-pie", "-fvisibility=hidden", "-fno-ident",
+            "-ffunction-sections", "-fdata-sections",
+            "-Wl,--gc-sections", "-Wl,--icf=all",
+            "-Wl,-z,max-page-size=16384", "-Wl,--build-id=none", "-Wl,--strip-all",
+            gyro_src, "-landroid", "-lm", "-o", gyro_out,
+        ])
+        verify_elf(readelf, gyro_out, require_zero_relocs=False)
+        gsz = os.path.getsize(gyro_out)
+        print(f"[OK] Built {os.path.relpath(gyro_out, repo)} ({gsz:,d} B / {gsz/1024:.1f} KB, PIE, p_align>=0x4000)")
+        print(f"     SHA256: {sha256_file(gyro_out)}", flush=True)
+
+    torch_src = os.path.join(repo, "scripts", "torch", "garnet_torchd.c")
+    if os.path.isfile(torch_src):
+        torch_out = os.path.join(repo, "module", "bin", "arm64", "garnet_torchd")
+        clang34 = os.path.join(ndk_bin, "aarch64-linux-android34-clang" + (".cmd" if os.name == "nt" else ""))
+        subprocess.check_call([
+            clang34, "-Oz", "-flto", "-Wall", "-Wextra", "-Werror", "-Wshadow",
+            "-fPIE", "-pie", "-fvisibility=hidden", "-fno-ident",
+            "-ffunction-sections", "-fdata-sections",
+            "-Wl,--gc-sections", "-Wl,--icf=all",
+            "-Wl,-z,max-page-size=16384", "-Wl,--build-id=none", "-Wl,--strip-all",
+            torch_src, "-o", torch_out,
+        ])
+        verify_elf(readelf, torch_out, require_zero_relocs=False)
+        tsz = os.path.getsize(torch_out)
+        print(f"[OK] Built {os.path.relpath(torch_out, repo)} ({tsz:,d} B / {tsz/1024:.1f} KB, PIE, p_align>=0x4000)")
+        print(f"     SHA256: {sha256_file(torch_out)}", flush=True)
 
     if not args.no_zip:
         ver = read_module_version(os.path.join(repo, "module", "module.prop"))

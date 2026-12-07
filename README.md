@@ -1,43 +1,76 @@
 # Garnet Cam Tweaks
 
-Universal, Magisk / KernelSU / APatch camera module for **Poco X6 5G / Redmi Note 13 Pro 5G (`garnet`)**.
+All-in-one Magisk / KernelSU / APatch camera module for **Poco X6 5G / Redmi Note 13 Pro 5G (`garnet`)**.
+
+This module unlocks **dozens of hidden flagship camera, video, photo, audio, and flashlight features** that are artificially locked or broken on `garnet` — all automatically applied at runtime with zero system overlay conflicts and no LSPosed required.
 
 ## Compatibility
 - **Device:** `garnet` (Poco X6 5G / Redmi Note 13 Pro 5G)
-- **ROM:** OxygenOS 16 / ColorOS ports, HyperOS 1–4 (CN/Global/ID/EU), and AOSP / Lunaris
-- **Camera App:** MIUI / Leica Camera (`com.android.camera`) — *falls back to HAL-only mode if unsupported*
+- **ROM:** OxygenOS 16 / ColorOS ports, HyperOS 1–4 (CN / Global / ID / EU), and AOSP / Lunaris
+- **Camera App:** MIUI / Leica Camera (`com.android.camera`) — *automatically falls back to HAL-only mode if another camera app is used*
 - **Root:** Magisk / KernelSU / APatch *(no LSPosed required)*
 
-## Features
-- **Native Lens Switching:** Smooth `0.6x ↔ 1x ↔ 10x` switching across Photo, Video, UltraWide, Macro, 64MP, and Pro modes with `[0.6x, 1x, 2x, 5x, 10x]` quick zoom buttons (`0.6x` hidden at `1080p60`, `1.0x–10x` unlocked at `1080p60`).
-- **Mid-Recording Rear ↔ Front Camera Flip:** Keep the camera switch button visible while recording (`30fps` & `60fps`), auto-sync Front FPS (`1080p60` unlocked on Front) with Rear, preserve running timer, and auto-stitch clips into one upright MP4 with interleaved AAC audio.
-- **Built-in Smooth Zoom:** Per-VSync symmetric log-space zoom smoother with smoothstep soft-start on both Zoom IN and Zoom OUT, gentle `0.6x ↔ 1x` lens handoff from any zoom level, and instant 1:1 pinch-to-zoom.
-- **Zoomed Photo OIS Fix:** Keeps Main camera OIS active when zooming past `1.0x` in Photo mode.
-- **Pro Mode 10-bit RAW & Stability:** Unlocks 10-bit `.dng` RAW capture in Pro Photo on OOS16, HyperOS, and Universal Leica, and fixes resolution-switch crash in Pro Video.
-- **OOS16 & AOSP Universal Leica Photo Fixes:** Fixes black output on Pro JPG, Flash ON, and Torch captures on OxygenOS 16 ports, and automatically routes Universal Leica on AOSP custom ROMs (`patch-apk-direct`) to direct-HAL JPEG (fixing `qdgralloc` NV21 ↔ MIVI/`cameraId 5` NV12 blue/orange & red/purple chroma swap while keeping native MIVI intact on HyperOS 1–4).
-- **Canon Log Video (`Pro Video`):** Unlocks Video Log across `720p`, `1080p 24/30/60fps`, `4K 24/30fps`, and **3.3K Open Gate** on all lenses using the official **Canon Log (`C-Log 1`)** curve (`7.3%–100% IRE`, artifact-free highlights, muted Log saturation, sharpening disabled).
-- **3.3K Open Gate (`3280×2464` 4:3, 24/30fps):** Dedicated `"Open Gate"` toggle in the top menu for both **Video** and **Pro Video (LOG)** with WYSIWYG 4:3 viewfinder, full `4624×3472` / `3264×2448` sensor readout, active EIS, full `0.6x–10x` lens switching, and locked `30fps` default (or optional `24fps`, bypassing Qualcomm IPA's `25fps` thermal clamp).
-- **Upgraded 16:9 Video IQ (`1080p24/30` & `4K24/30`):** Universally routes `<=30fps` 16:9 Video on Wide (`ov64b40` / `s5khp3`) and UltraWide (`imx355`) to their matching-width full `4:3` sensor modes — delivering the exact same sharp detail, rich non-pale color pipeline, and clean noise reduction as Open Gate/Photo while keeping `1080p60`, EIS, and `0.6x–10x` lens switching intact.
-- **Optional `24fps` Cinema Cadence (`1080p24` & `4K24`):** Unlocks native `24` in the top FPS bar alongside `30` (default) and `60`, using the hardware `[24, 24]` sensor FPS range (also respected in 3.3K Open Gate).
-- **4K & 24/60fps Hardware Gyro EIS:** Unlocks native HAL EISv3 (`vsquality` + `is60fpseisSupported`/`is1080p60fpseisSupported`) for `4K30`, `4K24`, `1080p24`, and `1080p60` alongside `720p30` and `1080p30`.
-- **Locked `1080p60` & Full `42°C` Thermal FPS Fix:** Disables low-light dynamic FPS drops (`is60fpsDynamicSupported=FALSE`, `dynamicFpsSupported=0@0`) and removes both `42°C → 25fps` Qualcomm IPA clamps (keeping `45°C`/`48°C` thermal safety intact).
-- **Smart Bitrate Split (SDR Daily vs Canon Log):** Balances daily SDR video for ~35–40% smaller files & cooler encoding (`4K`/Open Gate `45M HEVC / 58M H.264`; `1080p60` `28M / 36M`; `1080p24/30` `20M / 26M`; `720p` `12M / 16M`), while automatically switching to full grading bitrates whenever **Pro Video Canon Log** is active (`4K`/Open Gate `63M HEVC / 78M H.264`; `1080p` `33M / 42M`; `720p` `19M / 25M`).
-- **Photo Zoom, Live Photo & Canon Log Fix (v2.5.3):** Fixes single-shot Photo zoom (`0.6x–10x`) saved JPG mismatch by dynamically setting `SCALER_CROP_REGION` alongside `CONTROL_ZOOM_RATIO` in `applyZoomRatio` (unified with the Canon Log `TonemapCurve` / Open Gate 30fps `ZoomManager` hook so both work simultaneously) and forcing `applySuperResolution(false)` in `MiCamera2ShotStill` (preventing HAL `ChiFeature2Generic::updateCropRegionForSR` from wiping digital zoom crop); fixes Live Photo (`MotionPhoto`) single-shot `NullPointerException` in `CircularMediaRecorder` and writes OOS16 Gallery `UserComment=Oplus_8388608` (`tagflags 0x800000` OLivePhoto) alongside standard Google `GCamera:MotionPhoto="1"` + embedded HEVC/AAC MP4.
-- **Low-Light ISP & Stabilization Overhaul (v2.5.0):** Chromatix7 high-ISO chroma-only `anr12_ope_v2` spatial NR + `tf12_ope_v2` temporal chroma NR (fixes stock UltraWide `a2_max_c=256->255` 8-bit overflow, raises high-ISO `a2_min_c` & static-only `a1C/a4C` while keeping luma & motion thresholds 100% stock) + `asf33_ope_v2` anti-grit reduction strictly above ISO 800 (ISO <=800 100% stock), pre-MIPI sensor digital gain unlock (OV64B 4x / IMX355 2x), shutter-first AEC exposure knees, EISv3 Z-Lock roll stabilization, smart daytime OIS center-lock, and boosted FHD60/UW EIS margins.
-- **Image Quality Tuning:** Full-strength temporal NR (TF121) paired with anti-watercolor luma tuning (ANR121), dedicated UltraWide (`0.6x`) low-light shadow Chroma NR (eliminates red/magenta speckles without blurring luma), `IPELTM151` dynamic range tuning (gentle shadow lift, smoother highlight roll-off, cleaner local contrast), reduced digital oversharpening (0% sharpening in Video Log, soft natural detail with zero coarse halos in Photo/Video), calibrated Rec.709 colors, and full `0.6x` distortion correction (LDC).
+---
+
+## Everything Unlocked in This Module
+
+### Video & Pro Video
+- **Native `1440p` (`2560×1440`) Resolution:** Added directly into the built-in Resolution & FPS selector (`24 / 30 / 60 fps` on Main `1x` Wide, and native `24 / 30 fps` on `0.6x` UltraWide with smooth lens switching and EIS).
+- **3.3K Open Gate (`3280×2464`, 4:3, `24 / 30 fps`):** Dedicated **Open Gate** toggle in both Video and Pro Video using the full 4:3 sensor area with active EIS and full `0.6x–10x` lens switching.
+- **Canon Log (`C-Log 1`) Pro Video & Live Bitrate Pill:**
+  - Unlocks authentic **Canon Log (`C-Log 1`)** across `720p`, `1080p`, `1440p`, `4K`, and **3.3K Open Gate** on all lenses with natural color preservation, minimal noise reduction, zero artificial sharpening, and clean highlight roll-off.
+  - **1-Tap Floating Bitrate Pill (`LOG · 65M / 85M / 100M`):** Switch recording quality on the fly (`35M / 45M / 55M` at 1080p) and apply immediately on the very next recording, while keeping daily SDR recordings compact and cool.
+  - **Full Manual Exposure Parity:** Eliminates the 2× brightness jump when starting recording in Full Manual Pro Video (both SDR and Log) and fixes the `1080p60` half-ISO issue.
+- **Front `1080p 120fps` Slow-Motion & `1080p 60fps` Video:** Unlocks high-framerate selfie slow-motion and 60fps front video.
+- **Cinema `24fps` Cadence:** Adds native `24 fps` alongside `30` and `60` in the top FPS selector (also works in Open Gate).
+- **Mid-Recording Rear ↔ Front Camera Flip:** Switch between Rear and Front cameras while recording (`30fps` & `60fps`) with automatic FPS sync and seamless single-file stitching.
+- **4K, 1440p, 24fps & 60fps Hardware EIS + Locked Framerates:** Enables gyro stabilization across every video mode and removes low-light & mild thermal (`42°C`) FPS throttling while keeping real overheating protection intact.
+- **200Hz Gyroflow Stabilization Sidecar (`.gcsv`):** Automatically records a matching 200Hz hardware gyroscope log alongside every video for rock-solid post-stabilization in **Gyroflow** *(0% idle CPU, toggleable live without rebooting)*.
+
+### Flagship Camera Modes
+- **Dual Video (1-Tap Shortcut):** Record simultaneously with Front & Rear cameras, accessible directly from the Video top menu alongside Open Gate.
+- **Motion Capture:** Unlocks hardware-assisted fast-action shutter tracking.
+- **Movie Effects (5 Modes):** Unlocks **Movie Frame (2.39:1)**, **Slow Shutter**, **Night Time-Lapse**, **Dolly Zoom**, and **Parallel World**.
+
+### Photo, Pro Mode & 3rd-Party Camera Apps
+- **All-Lens Pro RAW (`.dng`):** Unlocks 10-bit RAW capture on **Main, UltraWide, Front, and Macro** lenses, with safe auto-handling when switching between `64MP` and `RAW`.
+- **UltraWide Long Exposure & High ISO:** Unlocks up to **16.1 seconds** shutter speed and **ISO 6400** on the `0.6x` UltraWide lens.
+- **3rd-Party Camera2 Unlock (GCam / Open Camera / ProShot):** Removes artificial exposure and ISO caps so third-party apps get full **32.1s / ISO 6400** on Main and **16.1s / ISO 6400** on UltraWide.
+- **Close-Focus Macro on Main Lens (`~7 cm`):** Extends the Main lens focus range closer for sharper close-up shots while keeping a hardware safety limit to protect the focus motor.
+- **Photo-Only 2× In-Sensor Zoom:** Keeps crisp 2× In-Sensor Zoom active for photos while disabling it in video for noticeably cleaner low-light footage.
+- **OOS16, HyperOS & AOSP Compatibility Fixes:** Fixes zoomed Photo OIS, Photo zoom crop mismatch, Live Photo / OLivePhoto saving, Pro JPG/Flash black-frame issues on OOS16 ports, and color-swap bugs on AOSP Universal Leica.
+
+### Lenses, Zoom & Image Quality
+- **Native Multi-Lens Switching (`0.6x ↔ 1x ↔ 10x`):** Smooth switching across Photo, Video, UltraWide, Macro, 64MP, and Pro modes with quick `[0.6x, 1x, 2x, 5x, 10x]` buttons.
+- **Built-in Smooth Zoom:** Butter-smooth cinematic zoom transitions on button taps and gentle `0.6x ↔ 1x` lens handoff without needing LSPosed/Klee Zoom Mod, while keeping pinch-to-zoom instant 1:1.
+- **Natural Image & Video Tuning:** Reduces harsh digital oversharpening and watercolor smoothing, cleans up UltraWide low-light chroma noise, enables full UltraWide distortion correction (LDC), balances colors & dynamic range, and uses full-sensor readout for sharper `<=30fps` 16:9 video.
+
+### Audio Upgrade
+- **Studio-Grade Video Audio (`AAC 320 kbps, 48 kHz Stereo`):** Upgrades all video recordings from muffled low-bitrate audio to crisp 320 kbps stereo.
+- **Unprocessed Pro Video Log Audio:** Automatically switches to raw unprocessed stereo microphones when recording in Pro Video Log to eliminate aggressive AGC pumping and left/right volume imbalance.
+
+### Dual-LED Flashlight & Video Torch Control
+- **Brighter Dual-LED Output + Thermal Safety Guard:** Safely boosts flashlight and video fill-light brightness with automatic temperature protection (`55°C / 62°C / 70°C` derating & 15-minute auto-off).
+- **MiuiCam Video Torch Pill (`Low / Med / High`):** Automatically appears in Video & Pro Video whenever the torch is turned on — tap to cycle between **70 mA, 130 mA, and 200 mA** live.
+- **`Garnet Torch` Quick Settings Tile:** Adds a standalone **Garnet Torch** tile in Control Center *(zero SystemUI modifications)*:
+  - **Tap:** Smooth fade-in / fade-out ON/OFF without closing Control Center.
+  - **Long-Press:** Native OxygenOS-style frosted bottom sheet with a **flicker-free live `10–250 mA` logarithmic brightness slider**.
+
+---
 
 ## Video Log Grading (DaVinci Resolve CST)
 - **Exposure:** Keep midtones centered on the live histogram with highlights clear of the right edge (or enable Exposure Verification / Zebra in Pro Video; with Auto ISO, use `EV 0` indoors and `EV -0.7` to `-1.0` outdoors).
 - **Input Color Space:** `Rec.709`
 - **Input Gamma:** `Canon Log`
-- **Output:** `Rec.709` / `Rec.709` (or `Gamma 2.4`, or `Cineon Film Log` for 2383 LUTs)
-- **Grade:** Pull Exposure down `~-1.4` to `-2.4` stops as needed and add `+15–25%` saturation to taste.
+- **Output:** `Rec.709` / `Rec.709` *(or `Gamma 2.4`, or `Cineon Film Log` for 2383 LUTs)*
+- **Grade:** Pull Exposure down `~-1.4` to `-2.4` stops as needed *(neutral chroma is preserved into CST — add slight saturation only to taste)*.
 
 ## Installation
-1. Download `garnet-cam-tweaks-v2.5.4.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
+1. Download `garnet-cam-tweaks-v3.0.0.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
 2. If you use **Klee Zoom Mod** (LSPosed / Vector), remove `com.android.camera` from its scope.
 3. Flash in Magisk / KernelSU / APatch and reboot.
-4. Optional: check `/data/adb/modules/garnet_oos16_uw_fix/patch.log` to verify patch status.
+4. *(Optional)* Add the **Garnet Torch** tile via Control Center → Edit tiles to access smooth `10–250 mA` flashlight brightness control.
+5. *(Optional)* Toggle 200Hz Gyroflow `.gcsv` logging live without rebooting: `setprop persist.garnet.gyrolog 0` (or `1`).
 
 ## Uninstall
 Remove the module from your root manager and reboot.
@@ -47,7 +80,6 @@ Requires Android NDK r28 (`ANDROID_NDK_HOME` or `--ndk`) and Python 3:
 ```bash
 python scripts/build.py
 ```
-Compiles `scripts/src/*.c` into the zero-relocation ARM64 static-PIE binary (`module/bin/arm64/garnet_patcher`), verifies `0` relocations and 16KB-page-safe `PT_LOAD` alignment, and packages `dist/garnet-cam-tweaks-v2.5.4.zip`. Java helper sources (`ZoomManager.java`, `VirtualCameraReprocessor.java`) live under `scripts/java/`.
 
 ## Credits
 - Vael ([@vael01id](https://github.com/vael01id))

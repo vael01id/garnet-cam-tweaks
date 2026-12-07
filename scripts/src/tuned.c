@@ -598,6 +598,36 @@ static size_t patch_tf12_ope_v2(const C7Tree *t, const char *kind) {
     return patched;
 }
 
+static size_t patch_aecx_iso100gain(const C7Tree *t, const char *kind) {
+    if (xstrcmp(kind, "wide") != 0) return 0;
+    float base_iso100 = 0.0f;
+    for (uint32_t k = 0; k < t->nrec; k++) {
+        const uint8_t *rec = t->buf + t->s0_off + (size_t)k * 60u;
+        if (rec[35] != 0 || xstrcmp((const char *)(rec + 4), "aecxarbitration") != 0) continue;
+        uint32_t mid = rd32(rec + 44), doff = rd32(rec + 48), dsz = rd32(rec + 52);
+        if (mid == 6u && dsz == 0x44u && (size_t)doff + dsz <= t->s1_sz) {
+            base_iso100 = rdf32(t->buf + t->s1_off + doff + 0x28u);
+            break;
+        }
+    }
+    if (base_iso100 < 1.9f || base_iso100 > 2.1f) return 0;
+    size_t patched = 0;
+    for (uint32_t k = 0; k < t->nrec; k++) {
+        const uint8_t *rec = t->buf + t->s0_off + (size_t)k * 60u;
+        if (rec[35] != 0 || xstrcmp((const char *)(rec + 4), "aecxarbitration") != 0) continue;
+        uint32_t mid = rd32(rec + 44), doff = rd32(rec + 48), dsz = rd32(rec + 52);
+        if (mid != 6u && dsz == 0x44u && (size_t)doff + dsz <= t->s1_sz) {
+            size_t foff = (size_t)t->s1_off + (size_t)doff + 0x28u;
+            float cur = rdf32(t->buf + foff);
+            if (cur > 0.9f && cur < 1.1f) {
+                wrf32(t->buf + foff, base_iso100);
+                patched++;
+            }
+        }
+    }
+    return patched;
+}
+
 int cmd_patch_tuned(const char *kind, const char *src, const char *dst) {
     const TunedWbSpec *sp = (const TunedWbSpec *)0;
     for (size_t i = 0; i < ARRAY_LEN(TUNED_WB_SPECS); i++) {
@@ -624,12 +654,13 @@ int cmd_patch_tuned(const char *kind, const char *src, const char *dst) {
     size_t ccm_patched = patch_cc13_ope_matrices(buf, sz, sp->ccm);
     size_t aec_patched = patch_aec_knees(buf, sz, kind);
     size_t eis_patched = patch_eis14_sw(buf, sz, kind);
-    size_t anr_patched = 0, asf_patched = 0, tf_patched = 0;
+    size_t anr_patched = 0, asf_patched = 0, tf_patched = 0, iso_patched = 0;
     C7Tree c7;
     if (c7_tree_init(&c7, buf, sz) == 0) {
         anr_patched = patch_anr12_ope_v2(&c7, kind);
         asf_patched = patch_asf33_ope_v2(&c7);
         tf_patched  = patch_tf12_ope_v2(&c7, kind);
+        iso_patched = patch_aecx_iso100gain(&c7, kind);
         c7_tree_free(&c7);
     }
     wr32(buf + sz - 4, crc32_calc(buf, sz - 4));
@@ -644,7 +675,8 @@ int cmd_patch_tuned(const char *kind, const char *src, const char *dst) {
     xput_u32(1, (uint32_t)eis_patched); xputs(1, " eis14_sw + ");
     xput_u32(1, (uint32_t)anr_patched); xputs(1, " anr12 + ");
     xput_u32(1, (uint32_t)asf_patched); xputs(1, " asf33 + ");
-    xput_u32(1, (uint32_t)tf_patched); xputs(1, " tf12\n");
+    xput_u32(1, (uint32_t)tf_patched); xputs(1, " tf12 + ");
+    xput_u32(1, (uint32_t)iso_patched); xputs(1, " iso100\n");
     return 0;
 }
 
@@ -653,19 +685,20 @@ int cmd_patch_sensormod(const char *kind, const char *src, const char *dst) {
         0x00,0x00,0x00,0x00,0x00,0xe0,0x2f,0x40,
         0x9a,0x99,0x99,0x99,0x99,0x99,0xf1,0x3f
     };
-    static const uint8_t pat_imx355[16] = {
-        0x00,0x00,0x00,0x00,0x00,0x00,0x30,0x40,
-        0x00,0x00,0x00,0x00,0x00,0x00,0xf0,0x3f
+    static const uint8_t pat_ov64b_margin[8] = {
+        0x9a,0x99,0x99,0x3e, 0xcd,0xcc,0x4c,0xbe /* 0.30f, -0.20f */
     };
-    const uint8_t *pat = (const uint8_t *)0;
-    uint64_t new_dgain_bits = 0;
-    if (xstrcmp(kind, "ov64b") == 0) {
-        pat = pat_ov64b;
-        new_dgain_bits = 0x4010000000000000ull; /* double 4.0 */
-    } else if (xstrcmp(kind, "imx355") == 0) {
-        pat = pat_imx355;
-        new_dgain_bits = 0x4000000000000000ull; /* double 2.0 */
-    } else {
+    static const uint8_t pat_ov64b_lens[24] = {
+        0xd7,0xa3,0x70,0x3d,0x0a,0xd7,0x12,0x40, /* 4.71 */
+        0xa4,0x70,0x3d,0x0a,0xd7,0xa3,0xfc,0x3f, /* 1.79 */
+        0x9a,0x99,0x99,0x99,0x99,0x99,0xb9,0x3f  /* 0.10 */
+    };
+    static const uint8_t pat_imx355_ag[8] = {
+        0x00,0x00,0x00,0x00,0x00,0x00,0x30,0x40 /* 16.0 */
+    };
+    int is_ov64b = (xstrcmp(kind, "ov64b") == 0);
+    int is_imx355 = (xstrcmp(kind, "imx355") == 0);
+    if (!is_ov64b && !is_imx355) {
         xputs(2, "ERR: unknown sensormod kind\n");
         return 2;
     }
@@ -680,18 +713,56 @@ int cmd_patch_sensormod(const char *kind, const char *src, const char *dst) {
         return 3;
     }
 
-    size_t pos = find_bytes(buf, sz - 4, pat, 16, 0);
-    if (pos == (size_t)-1 || find_bytes(buf, sz - 4, pat, 16, pos + 8) != (size_t)-1) {
+    int edits = 0;
+    if (is_ov64b) {
+        size_t pos = 0;
+        if (find_unique(buf, sz - 4, pat_ov64b, sizeof(pat_ov64b), &pos) == 1) {
+            wr64(buf + pos + 8, 0x4010000000000000ull); /* maxDigitalGain = 4.0 */
+            edits++;
+        }
+        /* T9: macroMargin 0.30f -> 0.38f (hard-capped <= 920 DAC) & MFD 0.10m -> 0.07m */
+        size_t pm = 0, pl = 0;
+        if (find_unique(buf, sz - 4, pat_ov64b_margin, sizeof(pat_ov64b_margin), &pm) == 1 &&
+            find_unique(buf, sz - 4, pat_ov64b_lens, sizeof(pat_ov64b_lens), &pl) == 1) {
+            wr32(buf + pm, 0x3ec28f5cu);                /* 0.38f */
+            wr64(buf + pl + 16, 0x3fb1eb851eb851ecull); /* 0.07 */
+            edits++;
+        }
+    } else {
+        /* T5 + v2.5.4: match maxAnalogGain=16.0, maxDG in {1.0,2.0}, vertOff=10, maxLC=63688, miMaxISO=2000 */
+        size_t hit = (size_t)-1, hits = 0, p = 0;
+        while ((p = find_bytes(buf, sz - 4, pat_imx355_ag, sizeof(pat_imx355_ag), p)) != (size_t)-1) {
+            if (p + 0x7cu <= sz - 4) {
+                uint64_t dg = rd64(buf + p + 8);
+                if ((dg == 0x3ff0000000000000ull || dg == 0x4000000000000000ull) &&
+                    rd32(buf + p + 0x18) == 10u &&
+                    rd32(buf + p + 0x24) == 63688u &&
+                    rd32(buf + p + 0x78) == 2000u) {
+                    hit = p;
+                    hits++;
+                }
+            }
+            p += 1;
+        }
+        if (hits == 1) {
+            wr64(buf + hit + 8,    0x4000000000000000ull); /* maxDigitalGain = 2.0 */
+            wr32(buf + hit + 0x24, 1262745u);              /* maxLineCount = 16.100s */
+            wr32(buf + hit + 0x78, 6400u);                 /* miMaxISOSensitivity = 6400 */
+            edits++;
+        }
+    }
+
+    if (!edits) {
         free_buf(buf, sz + 4096);
-        xputs(1, "[SKIP] sensormod "); xputs(1, kind); xputs(1, ": maxGain pair not uniquely matched\n");
+        xputs(1, "[SKIP] sensormod "); xputs(1, kind); xputs(1, ": 0 safe matches\n");
         return 3;
     }
-    wr64(buf + pos + 8, new_dgain_bits);
     wr32(buf + sz - 4, crc32_calc(buf, sz - 4));
 
     int rc = write_file_all(dst, buf, sz);
     free_buf(buf, sz + 4096);
     if (rc != 0) { xputs(2, "ERR: failed to write sensormod output\n"); return 1; }
-    xputs(1, "[OK] sensormod "); xputs(1, kind); xputs(1, ": unlocked pre-MIPI maxDigitalGain\n");
+    xputs(1, "[OK] sensormod "); xputs(1, kind); xputs(1, ": applied ");
+    xput_u32(1, (uint32_t)edits); xputs(1, " patches\n");
     return 0;
 }
