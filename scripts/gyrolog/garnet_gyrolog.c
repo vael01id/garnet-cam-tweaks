@@ -299,16 +299,76 @@ static bool moov_has_camm(const uint8_t *moov, size_t len) {
     return false;
 }
 
-/* Scan moov children for mvhd duration/next_track_ID, max track_id, and video rotation. */
+/* Scan moov children for mvhd duration/next_track_ID, max track_id, rotation, and Xiaomi firstFrameTimestamp. */
 struct moov_info {
     uint64_t mvhd_dur;
     uint32_t next_tid;
     uint32_t max_tid;
     size_t   mvhd_ntid_off;
+    int64_t  first_frame_us;
     int      video_rot;
     bool     has_mvhd;
     bool     has_camm;
+    bool     has_first_frame;
 };
+
+static void parse_xiaomi_meta(const uint8_t *meta, size_t mlen, struct moov_info *out) {
+    static const char KNAME[] = "com.xiaomi.camera.videoDebugInfo.firstFrameTimestamp";
+    const size_t klen = sizeof(KNAME) - 1;
+
+    /* 'meta' may be a FullBox (4-byte ver/flags) or bare container (QuickTime/Android) */
+    size_t pos = 0;
+    if (mlen >= 12) {
+        uint32_t t0 = be32(meta + 4);
+        if (t0 != 0x68646C72u && t0 != 0x6B657973u && t0 != 0x696C7374u)
+            pos = 4;
+    }
+
+    uint32_t target_idx = 0;
+    size_t ilst_off = 0, ilst_end = 0;
+    while (pos + 8 <= mlen) {
+        uint32_t typ;
+        size_t bsz, hsz;
+        if (!mem_box_hdr(meta, pos, mlen, &typ, &bsz, &hsz)) break;
+        if (typ == 0x6B657973u && bsz >= hsz + 8) { /* 'keys' */
+            uint32_t kcnt = be32(meta + pos + hsz + 4);
+            size_t q = pos + hsz + 8, kend = pos + bsz;
+            for (uint32_t i = 1; i <= kcnt && q + 8 <= kend; i++) {
+                uint32_t esz = be32(meta + q);
+                if (esz < 8 || esz > kend - q) break;
+                if (esz - 8 == klen && memcmp(meta + q + 8, KNAME, klen) == 0)
+                    target_idx = i;
+                q += esz;
+            }
+        } else if (typ == 0x696C7374u) { /* 'ilst' */
+            ilst_off = pos + hsz;
+            ilst_end = pos + bsz;
+        }
+        pos += bsz;
+    }
+    if (!target_idx || ilst_off >= ilst_end) return;
+
+    size_t q = ilst_off;
+    while (q + 8 <= ilst_end) {
+        uint32_t esz = be32(meta + q);
+        uint32_t idx = be32(meta + q + 4);
+        if (esz < 8 || esz > ilst_end - q) break;
+        if (idx == target_idx && esz >= 32) {
+            uint32_t dsz = be32(meta + q + 8);
+            if (dsz >= 24 && dsz <= esz - 8 &&
+                memcmp(meta + q + 12, "data", 4) == 0 &&
+                be32(meta + q + 16) == 65u) { /* BE signed 64-bit integer */
+                int64_t val = (int64_t)be64(meta + q + 24);
+                if (val > 0) {
+                    out->first_frame_us = val;
+                    out->has_first_frame = true;
+                }
+                return;
+            }
+        }
+        q += esz;
+    }
+}
 
 static void parse_moov_info(const uint8_t *moov, size_t len, struct moov_info *out) {
     memset(out, 0, sizeof(*out));
@@ -320,7 +380,9 @@ static void parse_moov_info(const uint8_t *moov, size_t len, struct moov_info *o
         uint32_t ctyp;
         size_t csz, chsz;
         if (!mem_box_hdr(moov, pos, len, &ctyp, &csz, &chsz)) break;
-        if (ctyp == 0x6D766864u) { /* 'mvhd' */
+        if (ctyp == 0x6D657461u && csz > chsz) { /* 'meta' */
+            parse_xiaomi_meta(moov + pos + chsz, csz - chsz, out);
+        } else if (ctyp == 0x6D766864u) { /* 'mvhd' */
             const uint8_t *p = moov + pos + chsz;
             size_t plen = csz - chsz;
             if (plen >= 100 && p[0] == 0) {
@@ -533,7 +595,8 @@ static void pack_camm_pkt(uint8_t dst[16], uint16_t type, float sx, float sy, fl
  * Returns: 1 = embedded (or already present), 0 = permanent failure, -2 = moov not ready yet.
  */
 static int embed_camm_into_mp4(const char *mp4_path, FILE *rec_fp, uint64_t n_recs,
-                               uint64_t *samples_out) {
+                               int64_t t0_mono_us, uint64_t last_t_us,
+                               uint64_t *samples_out, int64_t *trim_us_out) {
     int fd = open(mp4_path, O_RDWR);
     if (fd < 0) {
         dlog("[camm] open(%s): %s\n", mp4_path, strerror(errno));
@@ -603,6 +666,15 @@ static int embed_camm_into_mp4(const char *mp4_path, FILE *rec_fp, uint64_t n_re
         return 0;
     }
 
+    /* Hardware zero-offset sync: trim pre-roll samples before MiuiCam's Frame #0 CLOCK_MONOTONIC timestamp */
+    uint64_t trim_us = 0;
+    if (mi.has_first_frame && t0_mono_us > 0) {
+        int64_t delta = mi.first_frame_us - t0_mono_us;
+        if (delta > 0 && delta < 10000000LL && last_t_us > (uint64_t)delta + 500000ULL) {
+            trim_us = (uint64_t)delta;
+        }
+    }
+
     /* Pass 1 over binary temp log: build RLE stts & sample count */
     struct stts_run *runs = NULL;
     size_t run_cnt = 0, run_cap = 0;
@@ -618,7 +690,9 @@ static int embed_camm_into_mp4(const char *mp4_path, FILE *rec_fp, uint64_t n_re
         size_t got = fread(rbuf, sizeof(struct imu_rec), want, rec_fp);
         if (got == 0) break;
         for (size_t i = 0; i < got; i++) {
-            uint64_t t = rbuf[i].t_us;
+            if (trim_us > 0 && rbuf[i].t_us + 2500ULL < trim_us)
+                continue;
+            uint64_t t = (rbuf[i].t_us >= trim_us) ? (rbuf[i].t_us - trim_us) : 0ULL;
             if (rbuf[i].flags & 1u) {
                 /* Accel at t, Gyro at t + 1 us (strictly monotonic positive stts) */
                 if (!has_prev) {
@@ -744,6 +818,8 @@ static int embed_camm_into_mp4(const char *mp4_path, FILE *rec_fp, uint64_t n_re
             size_t got = fread(rbuf, sizeof(struct imu_rec), want, rec_fp);
             if (got == 0) break;
             for (size_t i = 0; i < got; i++) {
+                if (trim_us > 0 && rbuf[i].t_us + 2500ULL < trim_us)
+                    continue;
                 if (io_used + 32 > sizeof(io)) {
                     ok = pwrite_all(fd, io, io_used, cur_off);
                     if (!ok) break;
@@ -804,6 +880,7 @@ static int embed_camm_into_mp4(const char *mp4_path, FILE *rec_fp, uint64_t n_re
     free(orig_moov);
     close(fd);
     if (ok && samples_out) *samples_out = n_samples;
+    if (ok && trim_us_out) *trim_us_out = (int64_t)trim_us;
     return ok ? 1 : 0;
 }
 
@@ -995,6 +1072,7 @@ struct session {
     int64_t wait_rename_ms;
     uint32_t move_cookie;
     int64_t t0_ns;
+    int64_t t0_mono_us;
     int64_t last_gyro_ns;
     uint64_t samples;
     float last_ax, last_ay, last_az;
@@ -1101,8 +1179,18 @@ static void drain_sensors(struct session *s, struct sensor_ctx *sc) {
                 int64_t ts = ev[i].timestamp;
                 if (s->samples > 0 && ts <= s->last_gyro_ns)
                     continue;
-                if (s->samples == 0)
+                if (s->samples == 0) {
                     s->t0_ns = ts;
+                    struct timespec tm, tb;
+                    clock_gettime(CLOCK_MONOTONIC, &tm);
+                    clock_gettime(CLOCK_BOOTTIME, &tb);
+                    int64_t mono_ns = (int64_t)tm.tv_sec * 1000000000LL + tm.tv_nsec;
+                    int64_t boot_ns = (int64_t)tb.tv_sec * 1000000000LL + tb.tv_nsec;
+                    if (llabs(ts - boot_ns) < llabs(ts - mono_ns))
+                        s->t0_mono_us = (ts - (boot_ns - mono_ns)) / 1000LL;
+                    else
+                        s->t0_mono_us = ts / 1000LL;
+                }
                 s->last_gyro_ns = ts;
 
                 struct imu_rec rec;
@@ -1149,9 +1237,14 @@ static void finalize_session(struct session *s, struct sensor_ctx *sc,
     }
 
     uint64_t camm_samples = 0;
+    int64_t trim_us = 0;
+    uint64_t last_t_us = (s->last_gyro_ns > s->t0_ns)
+                             ? (uint64_t)(s->last_gyro_ns - s->t0_ns) / 1000ULL
+                             : 0ULL;
     int rc = 0;
     for (int attempt = 0; attempt < 4; attempt++) {
-        rc = embed_camm_into_mp4(mp4_path, s->fp, s->samples, &camm_samples);
+        rc = embed_camm_into_mp4(mp4_path, s->fp, s->samples, s->t0_mono_us, last_t_us,
+                                 &camm_samples, &trim_us);
         if (rc != -2) break;
         usleep(100000); /* 100ms wait if moov is still flushing */
     }
@@ -1165,8 +1258,9 @@ static void finalize_session(struct session *s, struct sensor_ctx *sc,
 
     double dur_s = (s->samples > 1) ? (double)(s->last_gyro_ns - s->t0_ns) * 1e-9 : 0.0;
     double hz = (dur_s > 0.0) ? (double)(s->samples - 1) / dur_s : 0.0;
-    dlog("[done] %s camm=%s(%" PRIu64 " pkts) gcsv=%d ticks=%" PRIu64 " dur=%.2fs %.1fHz\n",
-         mp4_path, rc == 1 ? "ok" : "fail", camm_samples, gcsv_ok ? 1 : 0, s->samples, dur_s, hz);
+    dlog("[done] %s camm=%s(%" PRIu64 " pkts, trim=%.1fms) gcsv=%d ticks=%" PRIu64 " dur=%.2fs %.1fHz\n",
+         mp4_path, rc == 1 ? "ok" : "fail", camm_samples, (double)trim_us * 1e-3,
+         gcsv_ok ? 1 : 0, s->samples, dur_s, hz);
 
     fclose(s->fp);
     s->fp = NULL;
@@ -1195,8 +1289,9 @@ static int check_mp4_cli(const char *path) {
             if (buf && pread_all(fd, buf, blen, off + hsz)) {
                 struct moov_info mi;
                 parse_moov_info(buf, blen, &mi);
-                printf("size=%" PRIu64 " moov_eof=%d rot=%d tracks=%u has_camm=%d\n",
-                       fsz, (off + bsz == fsz) ? 1 : 0, mi.video_rot, mi.max_tid, mi.has_camm ? 1 : 0);
+                printf("size=%" PRIu64 " moov_eof=%d rot=%d tracks=%u has_camm=%d first_frame_us=%" PRId64 "\n",
+                       fsz, (off + bsz == fsz) ? 1 : 0, mi.video_rot, mi.max_tid,
+                       mi.has_camm ? 1 : 0, mi.has_first_frame ? mi.first_frame_us : (int64_t)-1);
             }
             free(buf);
             close(fd);
