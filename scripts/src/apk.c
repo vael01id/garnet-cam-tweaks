@@ -205,6 +205,7 @@ int cmd_patch_apk(const char *src, const char *dst, int aosp_uv) {
         fz += apply_front_slowmo_120_patch(dex, ze.csz, &fst);
         fz += apply_audio_source_hook(dex, ze.csz, &smoother_hooked);
         fz += apply_flash_torch_hook(dex, ze.csz, &smoother_hooked);
+        fz += apply_lut_import_fix(dex, ze.csz, &smoother_hooked);
         int e = pe + me + se + oe + re + og + br + vf + zx + fz;
         if (find_bytes(dex, ze.csz, RULE_BLOB + DEX_A0_TRAMPOLINE_OFF, 20, 0) != (size_t)-1) {
             smoother_hooked = 1;
@@ -233,7 +234,8 @@ int cmd_patch_apk(const char *src, const char *dst, int aosp_uv) {
                      apply_27k_quality_patches(buf + ze.doff, ze.csz, &dyn_smoother) +
                      apply_front_slowmo_120_patch(buf + ze.doff, ze.csz, &fst) +
                      apply_audio_source_hook(buf + ze.doff, ze.csz, &dyn_smoother) +
-                     apply_flash_torch_hook(buf + ze.doff, ze.csz, &dyn_smoother);
+                     apply_flash_torch_hook(buf + ze.doff, ze.csz, &dyn_smoother) +
+                     apply_lut_import_fix(buf + ze.doff, ze.csz, &dyn_smoother);
             if (e + ue + fe > 0) {
                 dex_finalize_crc(buf, &ze);
                 dyn_edits += e + ue + fe;

@@ -201,6 +201,7 @@ extern const uint8_t CHI_ISZ_VIDEO_OFF_CTX[28];
 extern const uint8_t IMX355_LSHIFT_CTX[32];
 extern const uint8_t CAMQCOM_LTM151_CLOG_CTX[36];
 extern const uint8_t CAMQCOM_GTM121_CLOG_CTX[40];
+extern const uint8_t CAMQCOM_CV121_CLOG_CTX[40];
 
 /* ---- ELF64 / AArch64 helpers (elf_arm64.c) ---- */
 int      validate_elf64_aarch64(const uint8_t *buf, size_t sz);
@@ -311,6 +312,7 @@ int apply_front_60fps_patch(uint8_t *dex, size_t dlen);
 int apply_video_flip_patches(uint8_t *dex, size_t dlen, int *out_zm_hooked);
 int apply_raw_log_patches(uint8_t *dex, size_t dlen, int *out_zlog_hooked);
 int apply_flash_torch_hook(uint8_t *dex, size_t dlen, int *out_zm_hooked);
+int apply_lut_import_fix(uint8_t *dex, size_t dlen, int *out_zm_hooked);
 int apply_opengate_patches(uint8_t *dex, size_t dlen, int *out_zm_hooked);
 
 typedef struct {

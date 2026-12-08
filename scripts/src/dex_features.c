@@ -879,3 +879,97 @@ int apply_flash_torch_hook(uint8_t *dex, size_t dlen, int *out_zm_hooked) {
     }
     return 0;
 }
+
+/* Fix Pro Video LUT import on non-MIUI ROMs (OOS/AOSP):
+ * A) FragmentLut.gotoFileExplorer -> ZoomManager.apply(this) (ACTION_OPEN_DOCUMENT instead of Xiaomi File Explorer)
+ * B) ProVideoModule.importFile(Uri) -> ZoomManager.apply(uri) returns String[]{displayName, ext} for SAF content:// URIs */
+int apply_lut_import_fix(uint8_t *dex, size_t dlen, int *out_zm_hooked) {
+    DexView dv;
+    if (!dex_parse_view(dex, dlen, &dv)) return 0;
+
+    uint32_t tid_fl  = dex_find_type_id(dex, dlen, &dv, "Lcom/android/camera/ui/lut/FragmentLut;");
+    uint32_t tid_pvm = dex_find_type_id(dex, dlen, &dv, "Lcom/android/camera/module/video/ProVideoModule;");
+    if (tid_fl == 0xFFFFFFFFu && tid_pvm == 0xFFFFFFFFu) return 0;
+
+    uint32_t sid_zm = dex_find_str_id(dex, dlen, &dv, "ZoomManager");
+    uint32_t sid_ap = dex_find_str_id(dex, dlen, &dv, "apply");
+    DexReflIds rf;
+    if (sid_zm >= 0x10000u || sid_ap >= 0x10000u || !dex_find_refl_ids(dex, dlen, &dv, &rf))
+        return 0;
+
+    uint32_t tid_sa = dex_find_type_id(dex, dlen, &dv, "[Ljava/lang/String;");
+    uint32_t mid_gp = dex_find_meth_id_shorty(dex, dlen, &dv, "Landroid/net/Uri;", "getPath", "L");
+
+    int edits = 0;
+    DexMethodIter it;
+    DexMethod m;
+    dex_iter_init(&it, dex, dlen, &dv);
+    while (dex_iter_next(&it, &m)) {
+        if (m.cidx != tid_fl && m.cidx != tid_pvm) { dex_iter_skip_cls(&it); continue; }
+        uint8_t *code = m.code;
+        size_t clen = m.clen;
+        size_t mnl = 0;
+        const uint8_t *mn = dex_method_name_str(dex, dlen, &dv, m.midx, &mnl);
+        if (!mn) continue;
+
+        /* Hook A: FragmentLut.gotoFileExplorer()V (68B) */
+        if (m.cidx == tid_fl && mnl == 16 && memcmp(mn, "gotoFileExplorer", 16) == 0 &&
+            dex_meth_shorty_eq(dex, dlen, &dv, m.midx, "V") &&
+            m.regs == 3 && m.ins == 1 && m.outs == 3 && m.tries == 0 && clen == 68 &&
+            code[0] == 0x54 && code[1] == 0x20 && code[4] == 0x12 && code[5] == 0x11 &&
+            code[6] == 0x5c && code[7] == 0x01) {
+            static const uint8_t req_lut[4] = {0x37, 0x8c, 0x00, 0x00};
+            if (find_bytes(code, clen, req_lut, 4, 10) != (size_t)-1) {
+                wr16(dex + m.coff, 4);      /* regs 3 -> 4: v_this moves v2 -> v3, freeing v0..v2 */
+                wr32(dex + m.coff + 8, 0);  /* clear debug_info_off */
+                code[1] = 0x30;             /* iget-object v0, v3, mComponent */
+                size_t w = write_zm_call1_3reg(code + 10, 3, 0, 1, 2,
+                                               (uint16_t)sid_zm, (uint16_t)sid_ap, &rf);
+                code[10 + w]     = 0x0e;
+                code[10 + w + 1] = 0x00;
+                memset(code + 10 + w + 2, 0, clen - (10 + w + 2));
+                edits++;
+                if (out_zm_hooked) *out_zm_hooked = 1;
+            }
+        }
+
+        /* Hook B: ProVideoModule.importFile(Uri)V -> resolve SAF display name & ext into v0, v3 */
+        if (m.cidx == tid_pvm && tid_sa < 0x10000u && mid_gp < 0x10000u &&
+            mnl == 10 && memcmp(mn, "importFile", 10) == 0 &&
+            dex_meth_shorty_eq(dex, dlen, &dv, m.midx, "VL") &&
+            m.regs == 10 && m.ins == 2 && m.outs >= 3 && clen >= 220) {
+            size_t p_gp = 0;
+            if (dex_code_has_invoke(code, clen, mid_gp, &p_gp) &&
+                p_gp >= 8 && p_gp + 66 <= clen &&
+                code[p_gp] == 0x6e && code[p_gp + 1] == 0x10 &&
+                code[p_gp + 4] == 0x09 && code[p_gp + 5] == 0x00) {
+                size_t p_start = p_gp - 8;
+                size_t p_end   = p_gp + 64;
+                if (code[p_start] == 0x22 && code[p_start + 1] == 0x00 &&
+                    code[p_start + 4] == 0x22 && code[p_start + 5] == 0x03 &&
+                    code[p_end - 2] == 0x0c && code[p_end - 1] == 0x03 &&
+                    code[p_end] == 0x22 && code[p_end + 1] == 0x04 &&
+                    !dex_branch_inside(code, clen, p_start, p_end) &&
+                    !dex_range_in_try(dex, dlen, m.coff, m.tries, clen, p_start, p_end)) {
+                    size_t w = write_zm_call1_3reg(code + p_start, 9, 4, 5, 6,
+                                                   (uint16_t)sid_zm, (uint16_t)sid_ap, &rf);
+                    uint8_t tail[18] = {
+                        0x0c, 0x04,                                     /* move-result-object v4 */
+                        0x1f, 0x04, (uint8_t)tid_sa, (uint8_t)(tid_sa >> 8), /* check-cast v4, [String */
+                        0x12, 0x05,                                     /* const/4 v5, 0 */
+                        0x46, 0x00, 0x04, 0x05,                         /* aget-object v0, v4, v5 */
+                        0x12, 0x15,                                     /* const/4 v5, 1 */
+                        0x46, 0x03, 0x04, 0x05                          /* aget-object v3, v4, v5 */
+                    };
+                    memcpy(code + p_start + w, tail, sizeof(tail));
+                    w += sizeof(tail);
+                    if (p_end > p_start + w)
+                        memset(code + p_start + w, 0, (p_end - p_start) - w);
+                    edits++;
+                    if (out_zm_hooked) *out_zm_hooked = 1;
+                }
+            }
+        }
+    }
+    return edits;
+}

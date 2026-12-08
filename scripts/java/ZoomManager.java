@@ -5,10 +5,12 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.content.res.Resources;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -451,6 +453,9 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             applyMediaFormat((MediaFormat) obj);
             return null;
         }
+        if (obj instanceof Uri) {
+            return resolveLutUri((Uri) obj);
+        }
         try {
             if (obj instanceof View && tryPolishVideoQualityUi((View) obj)) {
                 return null;
@@ -464,7 +469,10 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             if (tryTagLivePhoto(obj)) {
                 return null;
             }
-            if ("ExtraAdapter".equals(obj.getClass().getSimpleName())) {
+            String sname = obj.getClass().getSimpleName();
+            if ("FragmentLut".equals(sname)) {
+                openLutPicker(obj);
+            } else if ("ExtraAdapter".equals(sname)) {
                 injectOpenGateMenuItem(obj);
             } else {
                 applyOpenGateProfile(obj);
@@ -523,6 +531,81 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         }
         return true;
     }
+
+    private static void openLutPicker(Object frag) {
+        try {
+            Activity act = null;
+            try {
+                Object a = frag.getClass().getMethod("getActivity").invoke(frag);
+                if (a instanceof Activity) act = (Activity) a;
+            } catch (Throwable ignored) {}
+            if (act == null) act = resolveClogActivity(null);
+            if (act == null || act.isFinishing()) {
+                Log.w(TAG, "openLutPicker: no active activity");
+                return;
+            }
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE);
+            it.setType("*/*");
+            try {
+                act.startActivityForResult(it, 35895);
+                Log.i(TAG, "openLutPicker: ACTION_OPEN_DOCUMENT req=35895");
+            } catch (Throwable t) {
+                Intent fb = new Intent(Intent.ACTION_GET_CONTENT);
+                fb.addCategory(Intent.CATEGORY_OPENABLE);
+                fb.setType("*/*");
+                act.startActivityForResult(fb, 35895);
+                Log.i(TAG, "openLutPicker: fallback ACTION_GET_CONTENT req=35895");
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "openLutPicker error", t);
+        }
+    }
+
+    private static String[] resolveLutUri(Uri uri) {
+        String name = null;
+        try {
+            Context ctx = resolveAppContext(null);
+            if (ctx != null) {
+                Cursor c = null;
+                try {
+                    c = ctx.getContentResolver().query(uri, new String[]{"_display_name"}, null, null, null);
+                    if (c != null && c.moveToFirst()) name = c.getString(0);
+                } catch (Throwable ignored) {
+                } finally {
+                    if (c != null) try { c.close(); } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (name == null || name.trim().isEmpty()) {
+            String seg = uri.getLastPathSegment();
+            if (seg == null) seg = uri.getPath();
+            if (seg != null) {
+                int colon = seg.lastIndexOf(':');
+                if (colon >= 0) seg = seg.substring(colon + 1);
+                name = seg;
+            }
+        }
+        if (name != null) {
+            int s1 = name.lastIndexOf('/');
+            if (s1 >= 0) name = name.substring(s1 + 1);
+            int s2 = name.lastIndexOf('\\');
+            if (s2 >= 0) name = name.substring(s2 + 1);
+            name = name.trim();
+        }
+        if (name == null || name.isEmpty()) {
+            name = "lut_" + System.currentTimeMillis() + ".cube";
+        }
+        int dot = name.lastIndexOf('.');
+        if (dot <= 0 || dot == name.length() - 1) {
+            name = name + ".cube";
+            dot = name.lastIndexOf('.');
+        }
+        String ext = name.substring(dot);
+        Log.i(TAG, "resolveLutUri: " + uri + " -> name=" + name + " ext=" + ext);
+        return new String[]{name, ext};
+    }
+
 
     /**
      * Entrypoint called from Lt5/f;.a0(FI)Z, or from CaptureRequestBuilder zoom applier
@@ -894,6 +977,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             boolean changed = (lastLoggedVideoLog == null || lastLoggedVideoLog.booleanValue() != active);
             if (changed) {
                 lastLoggedVideoLog = Boolean.valueOf(active);
+                syncClogMarkerFile(active);
                 Log.i(TAG, "videoLog curve " + (active ? "enabled" : "disabled"));
             }
             if (active) {
@@ -1246,6 +1330,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
             boolean hevc = "video/hevc".equals(mime);
             sLastVideoHevc = hevc;
             boolean logOn = isProVideoLogEnabled();
+            syncClogMarkerFile(logOn);
             int w = fmt.containsKey(MediaFormat.KEY_WIDTH)
                     ? fmt.getInteger(MediaFormat.KEY_WIDTH) : 1920;
             int h = fmt.containsKey(MediaFormat.KEY_HEIGHT)
@@ -1275,12 +1360,29 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
                 fmt.setInteger("video-qp-p-max", qpP);
                 fmt.setInteger("video-qp-b-min", 1);
                 fmt.setInteger("video-qp-b-max", qpB);
+                fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);
+                fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+                fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL);
             } else if (curBr > 100000000) {
                 fmt.setInteger(MediaFormat.KEY_BIT_RATE, 100000000);
             }
             Log.i(TAG, "MediaFormat OUT: " + fmt);
         } catch (Throwable t) {
             Log.e(TAG, "applyMediaFormat error", t);
+        }
+    }
+
+    private static void syncClogMarkerFile(boolean active) {
+        try {
+            Context app = resolveAppContext(null);
+            if (app == null) return;
+            File f = new File(app.getCacheDir(), "garnet_clog_active");
+            if (active) {
+                if (!f.exists()) f.createNewFile();
+            } else {
+                if (f.exists()) f.delete();
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -1312,6 +1414,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         }
         return true;
     }
+
 
     private static void ensureOpenGatePref(Context hint) {
         if (!openGateLoaded) {
@@ -1583,6 +1686,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         }
         return true;
     }
+
 
     private static boolean probeCcvqClass(Class<?> cls) {
         try {
@@ -3802,6 +3906,7 @@ public final class ZoomManager implements ValueAnimator.AnimatorUpdateListener, 
         fldRtResumeMs = longs.get(2);  // e
         return true;
     }
+
 
     private static Object getRuntimeInfo(Object vm) {
         try {

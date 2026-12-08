@@ -290,6 +290,18 @@ static int patch_hal_camera_qcom(uint8_t *buf, size_t sz) {
         edits += install_rx_cave_u32(buf, sz, hpos + 28, 16, 0x20,
                                      gtm121_clog_cave, ARRAY_LEN(gtm121_clog_cave));
     }
+    /* C-Log Color Purity: Neutralize Titan 640 IPECV121 (+22% SDR chroma boost -> 0.82x neutral) on C-Log */
+    if (find_rx_unique(buf, sz, CAMQCOM_CV121_CLOG_CTX, sizeof(CAMQCOM_CV121_CLOG_CTX), &hpos)) {
+        static const uint32_t cv121_clog_cave[28] = {
+            0x2a0003f5u, 0x35000340u, 0xf9478b48u, 0xb4000308u, 0x3941d109u, 0x350002c9u,
+            0xb9407909u, 0x34000289u, 0xf9400668u, 0xb4000248u, 0xf9401d08u, 0xb4000208u,
+            0x91003108u, 0x5280008cu, 0x52801a4du, 0xb9400109u, 0x13002d2au, 0x1b0d7d4au,
+            0x13087d4au, 0x33002d49u, 0x13106d2bu, 0x1b0d7d6bu, 0x13087d6bu, 0x33102d69u,
+            0xb8004509u, 0x7100058cu, 0x54fffea1u, 0xd503201fu
+        };
+        edits += install_rx_cave_u32(buf, sz, hpos + 28, 16, 0x80,
+                                     cv121_clog_cave, ARRAY_LEN(cv121_clog_cave));
+    }
     return edits;
 }
 

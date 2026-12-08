@@ -17,8 +17,9 @@ This module unlocks **dozens of hidden flagship camera, video, photo, audio, and
 ### Video & Pro Video
 - **Native `1440p` (`2560×1440`) Resolution:** Added directly into the built-in Resolution & FPS selector (`24 / 30 / 60 fps` on Main `1x` Wide, and native `24 / 30 fps` on `0.6x` UltraWide with smooth lens switching and EIS).
 - **3.3K Open Gate (`3280×2464`, 4:3, `24 / 30 fps`):** Dedicated **Open Gate** toggle in both Video and Pro Video using the full 4:3 sensor area with active EIS and full `0.6x–10x` lens switching.
-- **Canon Log (`C-Log 1`) Pro Video & Live Bitrate Pill:**
-  - Unlocks authentic **Canon Log (`C-Log 1`)** across `720p`, `1080p`, `1440p`, `4K`, and **3.3K Open Gate** on all lenses with natural color preservation, minimal noise reduction, zero artificial sharpening, and clean highlight roll-off.
+- **Canon Log (`C-Log 1`) Pro Video, Full-Range Pipeline & Universal LUT Import:**
+  - Unlocks authentic **Canon Log (`C-Log 1`)** across `720p`, `1080p`, `1440p`, `4K`, and **3.3K Open Gate** on all lenses with hardware ISP `IPECV121` chroma neutralization (`0.82×` C-Log-only; Photo & SDR bit-identical), true **Full-Range (`0–255`, `pc/bt709`)** HEVC SPS VUI + MP4 `colr(nclx)` metadata tagging, minimal noise reduction, zero artificial sharpening, and clean highlight roll-off.
+  - **Universal Pro Video `.cube` LUT Importer + Monitoring LUTs:** Fixes broken LUT import on OOS16 / AOSP ROMs by replacing Xiaomi File Manager with Android's native SAF picker (`ACTION_OPEN_DOCUMENT`) + `_display_name` URI resolution. Includes 2 calibrated 33-point monitoring `.cube` LUTs in [`luts/`](luts/) (`Garnet_CLog1_to_Rec709.cube` & `Garnet_CLog1_Filmic_Rec709.cube`).
   - **1-Tap Floating Bitrate Pill (`LOG · 65M / 85M / 100M`):** Switch recording quality on the fly (`35M / 45M / 55M` at 1080p) and apply immediately on the very next recording, while keeping daily SDR recordings compact and cool.
   - **Full Manual Exposure Parity:** Eliminates the 2× brightness jump when starting recording in Full Manual Pro Video (both SDR and Log) and fixes the `1080p60` half-ISO issue.
 - **Front `1080p 120fps` Slow-Motion & `1080p 60fps` Video:** Unlocks high-framerate selfie slow-motion and 60fps front video.
@@ -61,14 +62,15 @@ This module unlocks **dozens of hidden flagship camera, video, photo, audio, and
 ---
 
 ## Video Log Grading (DaVinci Resolve CST)
-- **Exposure:** Keep midtones centered on the live histogram with highlights clear of the right edge (or enable Exposure Verification / Zebra in Pro Video; with Auto ISO, use `EV 0` indoors and `EV -0.7` to `-1.0` outdoors).
+- **Exposure:** Keep midtones centered on the live histogram (`M.M. 0.0`) with highlights clear of clipping (`▲`), or import [`luts/Garnet_CLog1_to_Rec709.cube`](luts/Garnet_CLog1_to_Rec709.cube) / [`luts/Garnet_CLog1_Filmic_Rec709.cube`](luts/Garnet_CLog1_Filmic_Rec709.cube) directly in Pro Video → **LUT → Import LUT** for live Rec.709 monitoring.
+- **Data Levels:** `Full` (`0–255` `pc/bt709` auto-detected via HEVC VUI & `colr`)
 - **Input Color Space:** `Rec.709`
 - **Input Gamma:** `Canon Log`
 - **Output:** `Rec.709` / `Rec.709` *(or `Gamma 2.4`, or `Cineon Film Log` for 2383 LUTs)*
-- **Grade:** Pull Exposure down `~-1.4` to `-2.4` stops as needed *(neutral chroma is preserved into CST — add slight saturation only to taste)*.
+- **Grade:** Pull Exposure down `~-1.4` to `-2.4` stops as needed *(ISP chroma boost is neutralized at capture — grade color freely without baked-in skin/sky saturation)*.
 
 ## Installation
-1. Download `garnet-cam-tweaks-v3.1.0.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
+1. Download `garnet-cam-tweaks-v3.1.1.zip` from [Releases](https://github.com/vael01id/garnet-cam-tweaks/releases/latest).
 2. If you use **Klee Zoom Mod** (LSPosed / Vector), remove `com.android.camera` from its scope.
 3. Flash in Magisk / KernelSU / APatch and reboot.
 4. *(Optional)* Add the **Garnet Torch** tile via Control Center → Edit tiles to access smooth `10–250 mA` flashlight brightness control.

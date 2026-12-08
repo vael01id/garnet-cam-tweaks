@@ -577,6 +577,241 @@ static uint8_t *build_camm_trak(uint32_t tid, uint64_t mvhd_dur, uint64_t mdhd_d
     return buf;
 }
 
+#define CLOG_MARKER_FILE "/data/data/com.android.camera/cache/garnet_clog_active"
+
+struct sps_br {
+    const uint8_t *b;
+    size_t nbits;
+    size_t p;
+    bool err;
+};
+
+static uint32_t sps_u(struct sps_br *br, unsigned n) {
+    if (br->err || n > 32 || br->p + n > br->nbits) {
+        br->err = true;
+        return 0;
+    }
+    uint32_t v = 0;
+    for (unsigned i = 0; i < n; i++) {
+        v = (v << 1) | ((br->b[br->p >> 3] >> (7u - (br->p & 7u))) & 1u);
+        br->p++;
+    }
+    return v;
+}
+
+static uint32_t sps_ue(struct sps_br *br) {
+    unsigned z = 0;
+    while (!br->err && z < 32 && sps_u(br, 1) == 0) z++;
+    if (z >= 32) {
+        br->err = true;
+        return 0;
+    }
+    return ((1u << z) - 1u) + (z ? sps_u(br, z) : 0u);
+}
+
+/* Flip HEVC SPS VUI video_full_range_flag (0 -> 1) in-place with emulation-prevention guard. */
+static bool patch_hevc_sps_full_range(uint8_t *sps, size_t nlen) {
+    if (nlen < 16 || nlen > 512) return false;
+    uint8_t rbsp[512];
+    uint16_t raw_idx[512];
+    size_t rlen = 0;
+    for (size_t i = 2; i < nlen && rlen < sizeof(rbsp); i++) {
+        if (i >= 4 && sps[i - 2] == 0 && sps[i - 1] == 0 && sps[i] == 3)
+            continue;
+        rbsp[rlen] = sps[i];
+        raw_idx[rlen] = (uint16_t)i;
+        rlen++;
+    }
+    struct sps_br br = { rbsp, rlen * 8u, 0, false };
+    (void)sps_u(&br, 4); /* sps_video_parameter_set_id */
+    uint32_t max_sub = sps_u(&br, 3);
+    (void)sps_u(&br, 1); /* temporal_id_nesting */
+    (void)sps_u(&br, 2); (void)sps_u(&br, 1); (void)sps_u(&br, 5);
+    (void)sps_u(&br, 32); (void)sps_u(&br, 24); (void)sps_u(&br, 24);
+    (void)sps_u(&br, 8); /* general_level_idc */
+    if (max_sub > 7) return false;
+    uint8_t sub_p[8] = {0}, sub_l[8] = {0};
+    for (uint32_t i = 0; i < max_sub; i++) {
+        sub_p[i] = (uint8_t)sps_u(&br, 1);
+        sub_l[i] = (uint8_t)sps_u(&br, 1);
+    }
+    if (max_sub > 0) {
+        for (uint32_t i = max_sub; i < 8; i++) (void)sps_u(&br, 2);
+    }
+    for (uint32_t i = 0; i < max_sub; i++) {
+        if (sub_p[i]) { (void)sps_u(&br, 32); (void)sps_u(&br, 32); (void)sps_u(&br, 24); }
+        if (sub_l[i]) (void)sps_u(&br, 8);
+    }
+    (void)sps_ue(&br); /* sps_seq_parameter_set_id */
+    uint32_t cf = sps_ue(&br);
+    if (cf == 3) (void)sps_u(&br, 1);
+    (void)sps_ue(&br); (void)sps_ue(&br); /* width, height */
+    if (sps_u(&br, 1)) {
+        (void)sps_ue(&br); (void)sps_ue(&br); (void)sps_ue(&br); (void)sps_ue(&br);
+    }
+    (void)sps_ue(&br); (void)sps_ue(&br); /* bit_depth luma/chroma */
+    uint32_t log2_poc = sps_ue(&br) + 4u;
+    if (log2_poc > 16) return false;
+    uint32_t sub_ord = sps_u(&br, 1);
+    for (uint32_t i = sub_ord ? 0u : max_sub; i <= max_sub; i++) {
+        (void)sps_ue(&br); (void)sps_ue(&br); (void)sps_ue(&br);
+    }
+    for (int i = 0; i < 6; i++) (void)sps_ue(&br);
+    if (sps_u(&br, 1) && sps_u(&br, 1)) {
+        for (int sid = 0; sid < 4; sid++) {
+            int nmat = (sid < 3) ? 6 : 2;
+            for (int mid = 0; mid < nmat; mid++) {
+                if (!sps_u(&br, 1)) {
+                    (void)sps_ue(&br);
+                } else {
+                    int cn = 1 << (4 + (sid << 1));
+                    if (cn > 64) cn = 64;
+                    if (sid > 1) (void)sps_ue(&br);
+                    for (int k = 0; k < cn; k++) (void)sps_ue(&br);
+                }
+            }
+        }
+    }
+    (void)sps_u(&br, 1); (void)sps_u(&br, 1);
+    if (sps_u(&br, 1)) {
+        (void)sps_u(&br, 4); (void)sps_u(&br, 4);
+        (void)sps_ue(&br); (void)sps_ue(&br); (void)sps_u(&br, 1);
+    }
+    uint32_t nrps = sps_ue(&br);
+    if (nrps > 64) return false;
+    uint32_t rps_lens[65] = {0};
+    for (uint32_t i = 0; i < nrps; i++) {
+        if (i != 0 && sps_u(&br, 1)) {
+            (void)sps_u(&br, 1);
+            (void)sps_ue(&br);
+            uint32_t prev = rps_lens[i - 1];
+            uint32_t cnt = 0;
+            for (uint32_t j = 0; j <= prev; j++) {
+                uint32_t a = sps_u(&br, 1);
+                uint32_t b = a ? 1u : sps_u(&br, 1);
+                if (a || b) cnt++;
+            }
+            rps_lens[i] = cnt;
+        } else {
+            uint32_t n0 = sps_ue(&br), n1 = sps_ue(&br);
+            if (n0 > 64 || n1 > 64) return false;
+            for (uint32_t j = 0; j < n0; j++) { (void)sps_ue(&br); (void)sps_u(&br, 1); }
+            for (uint32_t j = 0; j < n1; j++) { (void)sps_ue(&br); (void)sps_u(&br, 1); }
+            rps_lens[i] = n0 + n1;
+        }
+    }
+    if (sps_u(&br, 1)) {
+        uint32_t nlt = sps_ue(&br);
+        if (nlt > 32) return false;
+        for (uint32_t i = 0; i < nlt; i++) { (void)sps_u(&br, log2_poc); (void)sps_u(&br, 1); }
+    }
+    (void)sps_u(&br, 1); (void)sps_u(&br, 1);
+    if (!sps_u(&br, 1)) return false; /* vui_parameters_present_flag */
+    if (sps_u(&br, 1)) {
+        if (sps_u(&br, 8) == 255u) { (void)sps_u(&br, 16); (void)sps_u(&br, 16); }
+    }
+    if (sps_u(&br, 1)) (void)sps_u(&br, 1);
+    if (!sps_u(&br, 1)) return false; /* video_signal_type_present_flag */
+    (void)sps_u(&br, 3); /* video_format */
+    size_t fr_bit = br.p;
+    uint32_t old_fr = sps_u(&br, 1);
+    if (br.err || old_fr != 0) return false;
+    size_t byte_i = fr_bit >> 3;
+    if (byte_i >= rlen) return false;
+    size_t raw_off = raw_idx[byte_i];
+    uint8_t new_b = (uint8_t)(sps[raw_off] | (1u << (7u - (fr_bit & 7u))));
+    if (raw_off >= 2 && sps[raw_off - 2] == 0 && sps[raw_off - 1] == 0 && new_b <= 3u)
+        return false;
+    sps[raw_off] = new_b;
+    return true;
+}
+
+/* Fix MP4 colr(nclx) -> BT.709 Full + HEVC hvcC SPS VUI video_full_range_flag=1 for C-Log clips. */
+static int patch_clog_full_range_moov(uint8_t *moov, size_t mlen) {
+    int patched = 0;
+    size_t o1 = 0;
+    while (o1 + 8 <= mlen) {
+        uint32_t t1; size_t sz1, h1;
+        if (!mem_box_hdr(moov, o1, mlen, &t1, &sz1, &h1)) break;
+        if (t1 == 0x7472616Bu) { /* trak */
+            size_t o2 = o1 + h1, e1 = o1 + sz1;
+            while (o2 + 8 <= e1) {
+                uint32_t t2; size_t sz2, h2;
+                if (!mem_box_hdr(moov, o2, e1, &t2, &sz2, &h2)) break;
+                if (t2 == 0x6D646961u) { /* mdia */
+                    size_t o3 = o2 + h2, e2 = o2 + sz2;
+                    while (o3 + 8 <= e2) {
+                        uint32_t t3; size_t sz3, h3;
+                        if (!mem_box_hdr(moov, o3, e2, &t3, &sz3, &h3)) break;
+                        if (t3 == 0x6D696E66u) { /* minf */
+                            size_t o4 = o3 + h3, e3 = o3 + sz3;
+                            while (o4 + 8 <= e3) {
+                                uint32_t t4; size_t sz4, h4;
+                                if (!mem_box_hdr(moov, o4, e3, &t4, &sz4, &h4)) break;
+                                if (t4 == 0x7374626Cu) { /* stbl */
+                                    size_t o5 = o4 + h4, e4 = o4 + sz4;
+                                    while (o5 + 8 <= e4) {
+                                        uint32_t t5; size_t sz5, h5;
+                                        if (!mem_box_hdr(moov, o5, e4, &t5, &sz5, &h5)) break;
+                                        if (t5 == 0x73747364u && sz5 > h5 + 16) { /* stsd */
+                                            size_t o6 = o5 + h5 + 8, e5 = o5 + sz5;
+                                            while (o6 + 8 <= e5) {
+                                                uint32_t t6; size_t sz6, h6;
+                                                if (!mem_box_hdr(moov, o6, e5, &t6, &sz6, &h6)) break;
+                                                if ((t6 == 0x68766331u || t6 == 0x68657631u || t6 == 0x61766331u) &&
+                                                    sz6 > h6 + 78) {
+                                                    size_t o7 = o6 + h6 + 78, e6 = o6 + sz6;
+                                                    while (o7 + 8 <= e6) {
+                                                        uint32_t t7; size_t sz7, h7;
+                                                        if (!mem_box_hdr(moov, o7, e6, &t7, &sz7, &h7)) break;
+                                                        size_t p7 = o7 + h7, l7 = sz7 - h7;
+                                                        if (t7 == 0x636F6C72u && l7 >= 11 &&
+                                                            memcmp(moov + p7, "nclx", 4) == 0) {
+                                                            put_be16(moov + p7 + 4, 1u);
+                                                            put_be16(moov + p7 + 6, 1u);
+                                                            put_be16(moov + p7 + 8, 1u);
+                                                            moov[p7 + 10] = 0x80u;
+                                                            patched |= 1;
+                                                        } else if (t7 == 0x68766343u && l7 >= 23) { /* hvcC */
+                                                            uint8_t narr = moov[p7 + 22];
+                                                            size_t q = p7 + 23, qend = p7 + l7;
+                                                            for (uint8_t a = 0; a < narr && q + 3 <= qend; a++) {
+                                                                uint8_t nt = moov[q] & 0x3Fu;
+                                                                uint16_t ncnt = (uint16_t)((moov[q + 1] << 8) | moov[q + 2]);
+                                                                q += 3;
+                                                                for (uint16_t k = 0; k < ncnt && q + 2 <= qend; k++) {
+                                                                    uint16_t nl = (uint16_t)((moov[q] << 8) | moov[q + 1]);
+                                                                    q += 2;
+                                                                    if (q + nl > qend) { q = qend; break; }
+                                                                    if (nt == 33u && patch_hevc_sps_full_range(moov + q, nl))
+                                                                        patched |= 2;
+                                                                    q += nl;
+                                                                }
+                                                            }
+                                                        }
+                                                        o7 += sz7;
+                                                    }
+                                                }
+                                                o6 += sz6;
+                                            }
+                                        }
+                                        o5 += sz5;
+                                    }
+                                }
+                                o4 += sz4;
+                            }
+                        }
+                        o3 += sz3;
+                    }
+                }
+                o2 += sz2;
+            }
+        }
+        o1 += sz1;
+    }
+    return patched;
+}
+
 static void pack_camm_pkt(uint8_t dst[16], uint16_t type, float sx, float sy, float sz) {
     /*
      * Garnet rear sensor (sensorOrientation=90) raw pixels have canonical Gyroflow
@@ -664,6 +899,10 @@ static int embed_camm_into_mp4(const char *mp4_path, FILE *rec_fp, uint64_t n_re
         free(orig_moov);
         close(fd);
         return 0;
+    }
+    if (access(CLOG_MARKER_FILE, F_OK) == 0) {
+        int fr = patch_clog_full_range_moov(orig_moov, moov_body_len);
+        if (fr) dlog("[clog] patched Full-Range BT.709 moov (mask=0x%x)\n", fr);
     }
 
     /* Hardware zero-offset sync: trim pre-roll samples before MiuiCam's Frame #0 CLOCK_MONOTONIC timestamp */
